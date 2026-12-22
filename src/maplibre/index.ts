@@ -1,7 +1,7 @@
 import type * as MapLibre from 'maplibre-gl'
 import type { AdapterEvents, LayerElements, MapAdapter, Viewport } from '../adapter'
 import { createGraphLayer, type GraphLayer, type GraphLayerOptions } from '../layer'
-import { MERCATOR, mercatorUnit } from '../projection'
+import { MERCATOR, mercatorUnit, mercatorUnitsPerMeter } from '../projection'
 import { sceneBounds, type Scene } from '../scene'
 
 /**
@@ -9,9 +9,10 @@ import { sceneBounds, type Scene } from '../scene'
  * container and are repainted on every map `render` event, so they stay in step during
  * animated pans, zooms and rotations.
  *
- * Supported: any zoom (fractional), bearing (rotation), map padding. Not supported:
- * pitch (a tilted, perspective view) — the overlay is drawn flat, so keep `maxPitch: 0`
- * on maps that use it; the adapter warns once if it sees a pitch. Set the layer's
+ * Supported: any zoom (fractional), bearing (rotation), pitch, map padding. In a pitched
+ * view, elements with an elevation (`Scene.nodeZ`, metres) are lifted off the ground; they
+ * are drawn over the map, so terrain and extruded buildings do not hide them. Not
+ * supported: the globe projection and camera roll. Set the layer's
  * `worldCopies` option to repeat the scene left and right of the main world, as MapLibre
  * repeats its tiles.
  *
@@ -21,12 +22,14 @@ import { sceneBounds, type Scene } from '../scene'
  * @module
  */
 
+/** MapLibre's default vertical field of view, for versions that cannot be asked. */
+const DEFAULT_FOV = 36.87
+
 const scratchX = new Float64Array(1)
 const scratchY = new Float64Array(1)
 
 /** A {@link MapAdapter} for a MapLibre GL map. Scene coordinates are longitude/latitude. */
 export function maplibreAdapter(map: MapLibre.Map): MapAdapter {
-  let warnedPitch = false
   return {
     projection: MERCATOR,
     cursorTarget: map.getCanvas(),
@@ -35,12 +38,10 @@ export function maplibreAdapter(map: MapLibre.Map): MapAdapter {
       const width = canvas.clientWidth || map.getContainer().clientWidth
       const height = canvas.clientHeight || map.getContainer().clientHeight
       const zoom = map.getZoom()
-      if (!warnedPitch && map.getPitch() > 0) {
-        warnedPitch = true
-        console.warn('skeinmap: the MapLibre adapter draws flat; set maxPitch: 0 on this map')
-      }
-      // The container centre, unprojected: honours map padding, which shifts it.
-      const c = map.unproject([width / 2, height / 2])
+      // Map padding moves the centre, and the camera's axis with it, off the container's middle.
+      const c = map.getCenter()
+      const pad = map.getPadding()
+      const fov = map.getVerticalFieldOfView?.() ?? DEFAULT_FOV
       mercatorUnit(c.lng, c.lat, scratchX, scratchY, 0)
       return {
         width,
@@ -51,6 +52,13 @@ export function maplibreAdapter(map: MapLibre.Map): MapAdapter {
         centerY: scratchY[0],
         rotation: (-map.getBearing() * Math.PI) / 180,
         zoom,
+        camera: {
+          pitch: (map.getPitch() * Math.PI) / 180,
+          distance: height / 2 / Math.tan((fov * Math.PI) / 360),
+          x: (width + (pad.left ?? 0) - (pad.right ?? 0)) / 2,
+          y: (height + (pad.top ?? 0) - (pad.bottom ?? 0)) / 2,
+          elevation: (map.getCenterElevation?.() ?? 0) * mercatorUnitsPerMeter(c.lat),
+        },
       }
     },
     attach(elements: LayerElements, events: AdapterEvents) {

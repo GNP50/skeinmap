@@ -17,7 +17,8 @@ Canvas 2D) and the kernels (WebAssembly or TypeScript), and watch the stats: bac
 instances drawn, level of detail in use, frame time. Hover for a tooltip; click a node to
 select it, which rewrites a few style bytes and calls `restyle()`. Shift-drag selects a box
 (`queryBox`). The display toggles exercise a node filter (`setFilter`), per-node colours by
-degree (`nodeColor`), arrowheads on the backbone, clusters recomputed per zoom
+degree (`nodeColor`), elevations by degree (`nodeZ`: tilt the MapLibre map with a right-button
+drag to see them), arrowheads on the backbone, clusters recomputed per zoom
 (`createClusterIndex`) and world copies on the maps; "Import GeoJSON" round-trips a small
 graph through `sceneToGeoJSON` / `sceneFromGeoJSON` with curved and great-circle links.
 

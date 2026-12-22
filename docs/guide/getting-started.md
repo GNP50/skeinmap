@@ -141,15 +141,15 @@ import { addGraphLayer, fitScene } from 'skeinmap/maplibre'
 const map = new maplibregl.Map({
   container: 'map',
   style: 'https://demotiles.maplibre.org/style.json',
-  maxPitch: 0, // the graph is drawn flat; see the note below
 })
 
 const layer = addGraphLayer(map, { scene, styles })
 fitScene(map, scene)
 ```
 
-The MapLibre adapter supports fractional zoom, bearing (rotation) and map padding. It does
-not support pitch: keep `maxPitch: 0`. It logs one warning if it sees a pitched map.
+The MapLibre adapter supports fractional zoom, bearing (rotation), pitch and map padding, but not
+the globe projection. On a pitched map, nodes with an
+[elevation](../concepts/scene.md#elevation) are lifted off the ground.
 
 ## React
 

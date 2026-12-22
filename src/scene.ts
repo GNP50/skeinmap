@@ -52,6 +52,24 @@ export interface Scene {
   /** See {@link Scene.pathUnitX}. */
   pathUnitY?: Float64Array
   /**
+   * Optional elevation, one per node: metres above sea level with a map adapter, world
+   * units with the standalone view. Higher nodes are drawn, picked and labelled over lower
+   * ones, and a view with a camera (a pitched MapLibre map) lifts them off the ground.
+   * Absent: index order. Read by `setScene`, not by `restyle`.
+   */
+  nodeZ?: Float64Array
+  /**
+   * Optional height used to order edges among themselves (edges always stay under nodes).
+   * Absent: the mean of the path's elevations, or of the two ends'. It does not move the
+   * line in a 3D view: {@link Scene.nodeZ} and {@link Scene.pathZ} do.
+   */
+  edgeZ?: Float64Array
+  /**
+   * Optional elevation of each path point, see {@link Scene.nodeZ}. Absent, or
+   * `NaN` for a point: interpolated along the path between the elevations of its two nodes.
+   */
+  pathZ?: Float64Array
+  /**
    * Optional per-node colour, `0xRRGGBBAA` (see {@link rgba} and {@link packColor}). `0`
    * (or any colour with alpha 0) means "use the style's fill". The style still gives the
    * stroke. Rewrite in place and call `restyle()`.
@@ -177,6 +195,10 @@ export class SceneBuilder {
   private readonly pathEnd: Grow<Uint32Array>
   private readonly px: Grow<Float64Array>
   private readonly py: Grow<Float64Array>
+  private readonly z: Grow<Float64Array>
+  private readonly pz: Grow<Float64Array>
+  private hasZ = false
+  private hasPathZ = false
 
   constructor(capacity: SceneBuilderOptions = {}) {
     const n = capacity.nodes ?? 64
@@ -195,6 +217,8 @@ export class SceneBuilder {
     this.pathEnd = new Grow(u32, e)
     this.px = new Grow(f64, p)
     this.py = new Grow(f64, p)
+    this.z = new Grow(f64, n)
+    this.pz = new Grow(f64, p)
   }
 
   /** Nodes added so far. */
@@ -207,8 +231,13 @@ export class SceneBuilder {
     return this.from.length
   }
 
-  /** Add a node; returns its index, for use in {@link SceneBuilder.edge}. */
-  node(x: number, y: number, style = 0): number {
+  /**
+   * Add a node; returns its index, for use in {@link SceneBuilder.edge}. `z` is its
+   * elevation ({@link Scene.nodeZ}); once one node has one, the others default to 0.
+   */
+  node(x: number, y: number, style = 0, z?: number): number {
+    if (z !== undefined) this.hasZ = true
+    this.z.push(z ?? 0)
     this.x.push(x)
     this.y.push(y)
     this.nStyle.push(style)
@@ -218,13 +247,14 @@ export class SceneBuilder {
   /**
    * Add an edge between two node indices; returns its index. `path` — a flat
    * `[x0, y0, x1, y1, …]` array or `[[x, y], …]` pairs, at least two points — replaces
-   * the straight line.
+   * the straight line. Points given as `[x, y, z]` carry an elevation ({@link Scene.pathZ});
+   * in a path where only some do, the others are at 0.
    */
   edge(
     from: number,
     to: number,
     style = 0,
-    path?: ArrayLike<number> | readonly (readonly [number, number])[] | null,
+    path?: ArrayLike<number> | readonly (readonly [number, number, number?])[] | null,
   ): number {
     this.from.push(from)
     this.to.push(to)
@@ -238,14 +268,18 @@ export class SceneBuilder {
           for (let k = 0; k + 1 < flat.length; k += 2) {
             this.px.push(flat[k])
             this.py.push(flat[k + 1])
+            this.pz.push(Number.NaN)
           }
         }
       } else {
-        const pairs = path as readonly (readonly [number, number])[]
+        const pairs = path as readonly (readonly [number, number, number?])[]
         if (pairs.length >= 2) {
-          for (const [px, py] of pairs) {
+          const own = pairs.some((p) => p[2] !== undefined)
+          if (own) this.hasPathZ = true
+          for (const [px, py, pz] of pairs) {
             this.px.push(px)
             this.py.push(py)
+            this.pz.push(own ? (pz ?? 0) : Number.NaN)
           }
         }
       }
@@ -271,7 +305,9 @@ export class SceneBuilder {
       scene.edgePathEnd = this.pathEnd.freeze()
       scene.pathX = this.px.freeze()
       scene.pathY = this.py.freeze()
+      if (this.hasPathZ) scene.pathZ = this.pz.freeze()
     }
+    if (this.hasZ) scene.nodeZ = this.z.freeze()
     return scene
   }
 }
@@ -327,8 +363,12 @@ export function validateScene(scene: Scene): string[] {
     ['nodeRadius', scene.nodeRadius, n],
     ['edgeColor', scene.edgeColor, m],
     ['edgeWidth', scene.edgeWidth, m],
+    ['nodeZ', scene.nodeZ, n],
+    ['edgeZ', scene.edgeZ, m],
+    ['pathZ', scene.pathZ, scene.pathX?.length ?? 0],
   ] as const) {
-    if (arr && arr.length < len) problems.push(`${name} is shorter than the element count`)
+    if (arr && arr.length < len)
+      problems.push(`${name} is shorter than ${name === 'pathZ' ? 'pathX' : 'the element count'}`)
   }
   return problems
 }

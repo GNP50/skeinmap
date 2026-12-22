@@ -1,3 +1,5 @@
+import { NEAR } from '../camera'
+import type { Stacking } from '../elevation'
 import { HIDDEN, isRouted, type Scene } from '../scene'
 import { FALLBACK_EDGE_STYLE, FALLBACK_NODE_STYLE, MAX_STYLES, parseCssColor, type SceneStyles } from '../styles'
 
@@ -17,7 +19,7 @@ import { FALLBACK_EDGE_STYLE, FALLBACK_NODE_STYLE, MAX_STYLES, parseCssColor, ty
  * - Styles are uniform arrays indexed by the per-element style byte, so a selection is a
  *   byte write plus re-uploading the style bytes, never the positions.
  *
- * Draw order follows the scene (edges, then nodes, each in index order). One difference
+ * Draw order follows the scene (edges, then nodes, each by elevation, then index). One difference
  * from Canvas 2D: overlapping segments of a translucent style accumulate opacity.
  *
  * @module
@@ -37,6 +39,13 @@ export interface GlView {
   dpr: number
   /** Radius/width multiplier. */
   scale: number
+  /** Container pixel of the view centre. */
+  anchorX: number
+  anchorY: number
+  /** Perspective (see `ViewCamera`); null draws flat and ignores heights. */
+  camera: { pitch: number; distance: number; elevation?: number } | null
+  /** Multiplies every height. */
+  zScale: number
 }
 
 /** Instances to draw: a node subset and edge segments (see `LodLevel`). */
@@ -47,8 +56,18 @@ export interface InstanceSubset {
   segP1: Int32Array
 }
 
+/** A scene's positions in units: nodes, path points, and their heights when it has any. */
+export interface UnitPositions {
+  x: Float64Array
+  y: Float64Array
+  z: Float64Array | null
+  px: Float64Array
+  py: Float64Array
+  pz: Float64Array | null
+}
+
 export interface GlRenderer {
-  setGeometry(scene: Scene, unitX: Float64Array, unitY: Float64Array, unitPX: Float64Array, unitPY: Float64Array): void
+  setGeometry(scene: Scene, units: UnitPositions, stacking: Stacking): void
   setStyles(scene: Scene, styles: SceneStyles): void
   setLevel(zoom: number, subset: InstanceSubset | null): void
   hasLevel(zoom: number): boolean
@@ -62,18 +81,44 @@ export interface GlRenderer {
   readonly lost: boolean
 }
 
+/**
+ * Units to container pixels, shared by the vertex shaders. With a camera (`u_cam.z`, its
+ * distance, above 0) positions go through view space — pixels from the anchor and depth —
+ * exactly as in `camera.ts`; `toView` is then in front of the camera when `z >= near()`.
+ */
+const VIEW = `uniform vec2 u_centerHi;
+uniform vec2 u_centerLo;
+uniform float u_k;
+uniform vec2 u_rot;
+uniform vec2 u_size;
+uniform float u_scale;
+uniform vec2 u_anchor;
+uniform vec4 u_cam;
+uniform float u_zScale;
+vec3 toView(vec4 pos, float z) {
+  vec2 d = ((pos.xy - u_centerHi) + (pos.zw - u_centerLo)) * u_k;
+  vec2 g = vec2(u_rot.x * d.x - u_rot.y * d.y, u_rot.y * d.x + u_rot.x * d.y);
+  if (u_cam.z <= 0.0) return vec3(g, 1.0);
+  float h = (z * u_zScale - u_cam.w) * u_k;
+  return vec3(g.x, g.y * u_cam.y - h * u_cam.x, u_cam.z - g.y * u_cam.x - h * u_cam.y);
+}
+float near() { return u_cam.z / ${NEAR}.0; }
+vec2 toScreen(vec3 v) { return (u_cam.z > 0.0 ? v.xy * (u_cam.z / v.z) : v.xy) + u_anchor; }
+bool clipNear(inout vec3 a, inout vec3 b) {
+  float n = near();
+  if (a.z < n && b.z < n) return false;
+  if (a.z < n) a = mix(a, b, (n - a.z) / (b.z - a.z));
+  else if (b.z < n) b = mix(b, a, (n - b.z) / (a.z - b.z));
+  return true;
+}`
+
 const NODE_VS = `#version 300 es
 layout(location=0) in vec2 a_corner;
 layout(location=1) in vec4 a_pos;
 layout(location=2) in uint a_style;
 layout(location=3) in vec4 a_color;
 layout(location=4) in float a_size;
-uniform vec2 u_centerHi;
-uniform vec2 u_centerLo;
-uniform float u_k;
-uniform vec2 u_rot;
-uniform vec2 u_size;
-uniform float u_scale;
+layout(location=5) in float a_z;
 uniform float u_radius[${MAX_STYLES}];
 uniform float u_strokeW[${MAX_STYLES}];
 uniform vec4 u_fill[${MAX_STYLES}];
@@ -83,21 +128,19 @@ flat out float v_r;
 flat out float v_sw;
 flat out vec4 v_fill;
 flat out vec4 v_stroke;
-vec2 toScreen(vec4 pos) {
-  vec2 d = ((pos.xy - u_centerHi) + (pos.zw - u_centerLo)) * u_k;
-  return vec2(u_rot.x * d.x - u_rot.y * d.y, u_rot.y * d.x + u_rot.x * d.y) + u_size * 0.5;
-}
+${VIEW}
 void main() {
   v_local = vec2(0.0);
   v_r = 0.0;
   v_sw = 0.0;
   v_fill = vec4(0.0);
   v_stroke = vec4(0.0);
-  if (a_style == ${HIDDEN}u) {
+  vec3 v = toView(a_pos, a_z);
+  if (a_style == ${HIDDEN}u || v.z < near()) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
-  vec2 px = toScreen(a_pos);
+  vec2 px = toScreen(v);
   uint s = min(a_style, ${MAX_STYLES - 1}u);
   float r = max(1.0, (a_size > 0.0 ? a_size : u_radius[s]) * u_scale);
   float sw = u_strokeW[s];
@@ -138,12 +181,7 @@ layout(location=2) in vec4 a_b;
 layout(location=3) in uint a_style;
 layout(location=4) in vec4 a_color;
 layout(location=5) in float a_width;
-uniform vec2 u_centerHi;
-uniform vec2 u_centerLo;
-uniform float u_k;
-uniform vec2 u_rot;
-uniform vec2 u_size;
-uniform float u_scale;
+layout(location=6) in vec2 a_z;
 uniform vec4 u_color[${MAX_STYLES}];
 uniform float u_width[${MAX_STYLES}];
 uniform float u_dashed[${MAX_STYLES}];
@@ -152,22 +190,21 @@ flat out float v_len;
 flat out float v_halfW;
 flat out float v_dashed;
 flat out vec4 v_color;
-vec2 toScreen(vec4 pos) {
-  vec2 d = ((pos.xy - u_centerHi) + (pos.zw - u_centerLo)) * u_k;
-  return vec2(u_rot.x * d.x - u_rot.y * d.y, u_rot.y * d.x + u_rot.x * d.y) + u_size * 0.5;
-}
+${VIEW}
 void main() {
   v_local = vec2(0.0);
   v_len = 0.0;
   v_halfW = 0.0;
   v_dashed = 0.0;
   v_color = vec4(0.0);
-  if (a_style == ${HIDDEN}u) {
+  vec3 va = toView(a_a, a_z.x);
+  vec3 vb = toView(a_b, a_z.y);
+  if (a_style == ${HIDDEN}u || !clipNear(va, vb)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
-  vec2 pa = toScreen(a_a);
-  vec2 pb = toScreen(a_b);
+  vec2 pa = toScreen(va);
+  vec2 pb = toScreen(vb);
   vec2 dir = pb - pa;
   float len = length(dir);
   vec2 t = len > 1e-6 ? dir / len : vec2(1.0, 0.0);
@@ -214,27 +251,22 @@ layout(location=2) in vec4 a_from;
 layout(location=3) in uint a_style;
 layout(location=4) in vec4 a_color;
 layout(location=5) in float a_nodeR;
-uniform vec2 u_centerHi;
-uniform vec2 u_centerLo;
-uniform float u_k;
-uniform vec2 u_rot;
-uniform vec2 u_size;
-uniform float u_scale;
+layout(location=6) in vec2 a_z;
 uniform vec4 u_color[${MAX_STYLES}];
 uniform float u_arrow[${MAX_STYLES}];
 flat out vec4 v_color;
-vec2 toScreen(vec4 pos) {
-  vec2 d = ((pos.xy - u_centerHi) + (pos.zw - u_centerLo)) * u_k;
-  return vec2(u_rot.x * d.x - u_rot.y * d.y, u_rot.y * d.x + u_rot.x * d.y) + u_size * 0.5;
-}
+${VIEW}
 void main() {
   v_color = vec4(0.0);
   gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
   if (a_style == ${HIDDEN}u) return;
   uint s = min(a_style, ${MAX_STYLES - 1}u);
   float len = u_arrow[s] * u_scale;
-  vec2 tip = toScreen(a_tip);
-  vec2 d = tip - toScreen(a_from);
+  vec3 vt = toView(a_tip, a_z.x);
+  vec3 vf = toView(a_from, a_z.y);
+  if (vt.z < near() || !clipNear(vt, vf)) return;
+  vec2 tip = toScreen(vt);
+  vec2 d = tip - toScreen(vf);
   float dist = length(d);
   float r = max(1.0, a_nodeR * u_scale);
   if (len <= 0.0 || dist < len * 1.5 + r) return;
@@ -304,13 +336,16 @@ interface InstanceSet {
   nodeSize: WebGLBuffer
   edgeColor: WebGLBuffer
   edgeWidth: WebGLBuffer
+  nodeZ: WebGLBuffer
+  edgeZ: WebGLBuffer
   nodeVao: WebGLVertexArrayObject
   edgeVao: WebGLVertexArrayObject
 }
 
 /** The full scene's instances: every node, one segment per straight edge and one per
- *  polyline segment of a routed edge. */
-export function fullSubset(sc: Scene): InstanceSubset {
+ *  polyline segment of a routed edge, in drawing order. */
+export function fullSubset(sc: Scene, stacking?: Stacking): InstanceSubset {
+  const edgeOrder = stacking?.edgeOrder
   const starts = sc.edgePathStart
   const ends = sc.edgePathEnd
   const routed = (e: number) => starts !== undefined && ends !== undefined && ends[e] - starts[e] >= 2
@@ -320,7 +355,8 @@ export function fullSubset(sc: Scene): InstanceSubset {
   const segP0 = new Int32Array(segs)
   const segP1 = new Int32Array(segs)
   let s = 0
-  for (let e = 0; e < sc.edgeCount; e++) {
+  for (let k = 0; k < sc.edgeCount; k++) {
+    const e = edgeOrder ? edgeOrder[k] : k
     if (routed(e)) {
       for (let p = starts![e]; p < ends![e] - 1; p++) {
         segEdge[s] = e
@@ -335,8 +371,11 @@ export function fullSubset(sc: Scene): InstanceSubset {
       s++
     }
   }
-  const nodes = new Uint32Array(sc.nodeCount)
-  for (let i = 0; i < sc.nodeCount; i++) nodes[i] = i
+  let nodes = stacking?.nodeOrder
+  if (!nodes) {
+    nodes = new Uint32Array(sc.nodeCount)
+    for (let i = 0; i < sc.nodeCount; i++) nodes[i] = i
+  }
   return { nodes, segEdge, segP0, segP1 }
 }
 
@@ -388,12 +427,12 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
   } catch {
     return null
   }
-  const common = ['u_centerHi', 'u_centerLo', 'u_k', 'u_rot', 'u_size', 'u_scale']
+  const common = ['u_centerHi', 'u_centerLo', 'u_k', 'u_rot', 'u_size', 'u_scale', 'u_anchor', 'u_cam', 'u_zScale']
   const nodeU = uniforms(gl, nodeProgram, [...common, 'u_radius', 'u_strokeW', 'u_fill', 'u_stroke'])
   const edgeU = uniforms(gl, edgeProgram, [...common, 'u_color', 'u_width', 'u_dashed'])
   const arrowU = uniforms(gl, arrowProgram, [...common, 'u_color', 'u_arrow'])
   // Per-element attributes read this constant when a scene has none: 0 = "use the style".
-  for (const loc of [3, 4, 5]) gl.vertexAttrib4f(loc, 0, 0, 0, 0)
+  for (const loc of [3, 4, 5, 6]) gl.vertexAttrib4f(loc, 0, 0, 0, 0)
 
   let lost = false
   const onLost = (e: Event) => {
@@ -417,6 +456,9 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
   let unitY: Float64Array = new Float64Array(0)
   let unitPX: Float64Array = new Float64Array(0)
   let unitPY: Float64Array = new Float64Array(0)
+  let unitZ: Float64Array | null = null
+  let unitPZ: Float64Array | null = null
+  let edgeOrder: Uint32Array | null = null
 
   function uploadStyleBytes(set: InstanceSet) {
     const sc = scene!
@@ -518,7 +560,50 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     gl.bindBuffer(gl.ARRAY_BUFFER, set.edgePos)
     gl.bufferData(gl.ARRAY_BUFFER, ep, gl.STATIC_DRAW)
     set.segCount = segs
+    uploadHeights(set)
     uploadStyleBytes(set)
+  }
+
+  /** Heights in units; without any the attributes stay at the constant 0. */
+  function uploadHeights(set: InstanceSet) {
+    const { nodes, segEdge, segP0, segP1 } = set.subset
+    if (unitZ) {
+      const z = new Float32Array(set.nodeCount)
+      for (let k = 0; k < z.length; k++) z[k] = unitZ[nodes[k]]
+      floatAttribute(set.nodeVao, set.nodeZ, 5, 1, z)
+    }
+    if (unitZ || unitPZ) {
+      const z = new Float32Array(set.segCount * 2)
+      for (let s = 0; s < set.segCount; s++) heightsOf(z, s * 2, segEdge[s], segP0[s], segP1[s])
+      floatAttribute(set.edgeVao, set.edgeZ, 6, 2, z)
+    }
+  }
+
+  /** Heights of the ends of a segment: path points `p0`, `p1`, or edge `e`'s nodes when -1. */
+  function heightsOf(out: Float32Array, at: number, e: number, p0: number, p1: number) {
+    if (p0 < 0) {
+      out[at] = unitZ ? unitZ[scene!.edgeFrom[e]] : 0
+      out[at + 1] = unitZ ? unitZ[scene!.edgeTo[e]] : 0
+    } else {
+      out[at] = unitPZ ? unitPZ[p0] : 0
+      out[at + 1] = unitPZ ? unitPZ[p1] : 0
+    }
+  }
+
+  function floatAttribute(
+    vao: WebGLVertexArrayObject,
+    buf: WebGLBuffer,
+    loc: number,
+    size: number,
+    data: Float32Array,
+  ) {
+    gl.bindVertexArray(vao)
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf)
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW)
+    gl.enableVertexAttribArray(loc)
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0)
+    gl.vertexAttribDivisor(loc, 1)
+    gl.bindVertexArray(null)
   }
 
   const createSet = (subset: InstanceSubset): InstanceSet => {
@@ -530,6 +615,8 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     const nodeSize = gl.createBuffer()
     const edgeColor = gl.createBuffer()
     const edgeWidth = gl.createBuffer()
+    const nodeZ = gl.createBuffer()
+    const edgeZ = gl.createBuffer()
 
     const nodeVao = gl.createVertexArray()
     gl.bindVertexArray(nodeVao)
@@ -575,6 +662,8 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       nodeSize,
       edgeColor,
       edgeWidth,
+      nodeZ,
+      edgeZ,
       nodeVao,
       edgeVao,
     }
@@ -593,6 +682,8 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       set.nodeSize,
       set.edgeColor,
       set.edgeWidth,
+      set.nodeZ,
+      set.edgeZ,
     ])
       gl.deleteBuffer(b)
     gl.deleteVertexArray(set.nodeVao)
@@ -608,6 +699,7 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
   const arrowStyle = gl.createBuffer()
   const arrowColor = gl.createBuffer()
   const arrowNodeR = gl.createBuffer()
+  const arrowZ = gl.createBuffer()
   const arrowVao = gl.createVertexArray()
   let arrowCount = 0
   gl.bindVertexArray(arrowVao)
@@ -640,7 +732,8 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     const sc = scene
     if (!sc || !styles.edges.some((st) => st && (st.arrow ?? 0) > 0)) return
     const list: number[] = []
-    for (let e = 0; e < sc.edgeCount; e++) {
+    for (let j = 0; j < sc.edgeCount; j++) {
+      const e = edgeOrder ? edgeOrder[j] : j
       const si = sc.edgeStyle[e]
       if (si !== HIDDEN && ((styles.edges[si] ?? FALLBACK_EDGE_STYLE).arrow ?? 0) > 0) list.push(e)
     }
@@ -649,16 +742,20 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     const st = new Uint8Array(n)
     const col = new Uint8Array(n * 4)
     const nr = new Float32Array(n)
+    const zs = new Float32Array(n * 2)
     for (let k = 0; k < n; k++) {
       const e = list[k]
       const to = sc.edgeTo[e]
       splitInto(pos, k * 8, unitX[to], unitY[to])
+      zs[k * 2] = unitZ ? unitZ[to] : 0
       if (isRouted(sc, e)) {
         const p = sc.edgePathEnd![e] - 2
         splitInto(pos, k * 8 + 4, unitPX[p], unitPY[p])
+        zs[k * 2 + 1] = unitPZ ? unitPZ[p] : 0
       } else {
         const from = sc.edgeFrom[e]
         splitInto(pos, k * 8 + 4, unitX[from], unitY[from])
+        zs[k * 2 + 1] = unitZ ? unitZ[from] : 0
       }
       st[k] = sc.edgeStyle[e]
       const c = sc.edgeColor ? sc.edgeColor[e] : 0
@@ -678,6 +775,7 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       gl.bindBuffer(gl.ARRAY_BUFFER, buf)
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW)
     }
+    floatAttribute(arrowVao, arrowZ, 6, 2, zs)
     arrowCount = n
   }
   const arrowTable = new Float32Array(MAX_STYLES)
@@ -722,18 +820,21 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     get lastDrawn() {
       return lastDrawn
     },
-    setGeometry(sc, ux, uy, upx, upy) {
+    setGeometry(sc, units, stacking) {
       scene = sc
-      unitX = ux
-      unitY = uy
-      unitPX = upx
-      unitPY = upy
+      unitX = units.x
+      unitY = units.y
+      unitZ = units.z
+      unitPX = units.px
+      unitPY = units.py
+      unitPZ = units.pz
+      edgeOrder = stacking.edgeOrder
       deleteSet(full)
       deleteSet(overlay)
       overlay = null
       dropLevels()
       arrowCount = 0
-      full = createSet(fullSubset(sc))
+      full = createSet(fullSubset(sc, stacking))
     },
     setStyles(sc, styles) {
       nodeTable.fill.fill(0)
@@ -802,6 +903,11 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
           gl.uniform2f(u.u_rot, cos, sin)
           gl.uniform2f(u.u_size, view.width, view.height)
           gl.uniform1f(u.u_scale, view.scale)
+          gl.uniform2f(u.u_anchor, view.anchorX, view.anchorY)
+          gl.uniform1f(u.u_zScale, view.zScale)
+          const c = view.camera
+          if (c) gl.uniform4f(u.u_cam, Math.sin(c.pitch), Math.cos(c.pitch), c.distance, c.elevation ?? 0)
+          else gl.uniform4f(u.u_cam, 0, 1, 0, 0)
         }
 
         gl.useProgram(edgeProgram)
@@ -839,7 +945,7 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       dropLevels()
       full = null
       overlay = null
-      for (const b of [nodeCorners, edgeCorners, arrowCorners, arrowPos, arrowStyle, arrowColor, arrowNodeR]) {
+      for (const b of [nodeCorners, edgeCorners, arrowCorners, arrowPos, arrowStyle, arrowColor, arrowNodeR, arrowZ]) {
         gl.deleteBuffer(b)
       }
       gl.deleteVertexArray(arrowVao)
