@@ -28,12 +28,12 @@
     "path": "dist/skeinmap_wasm_bg.wasm",
     "disablePlugins": ["@size-limit/esbuild"],
     "brotli": false,
-    "limit": "65 kB"
+    "limit": "50 kB"
   },
   {
     "name": "WebAssembly kernels (.wasm, brotli)",
     "path": "dist/skeinmap_wasm_bg.wasm",
     "disablePlugins": ["@size-limit/esbuild"],
-    "limit": "25.5 kB"
+    "limit": "19 kB"
   }
 ]

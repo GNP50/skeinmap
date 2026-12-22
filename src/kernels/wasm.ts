@@ -27,6 +27,9 @@ import type * as Glue from '../wasm/pkg/skeinmap_wasm.js'
 const EMPTY_U32 = new Uint32Array(0)
 const EMPTY_F64 = new Float64Array(0)
 
+/** The same bits as signed integers. */
+const signed = (a: Uint32Array) => new Int32Array(a.buffer, a.byteOffset, a.length)
+
 /** Frees Rust objects whose JS owner was collected without `dispose()`. */
 const registry =
   typeof FinalizationRegistry !== 'undefined'
@@ -63,14 +66,14 @@ export function createWasmKernels(glue: typeof Glue): Kernels {
     return {
       level(zoom, cellPx = DEFAULT_CLUSTER_CELL_PX): ClusterLevel {
         if (!handle) throw new Error('Clusterer used after dispose()')
-        const r = handle.level(zoom, cellPx)
+        const r = handle.level(cellPx / Math.pow(2, zoom))
         try {
           return {
             zoom,
-            clusterOf: r.take_cluster_of(),
-            x: r.take_x(),
-            y: r.take_y(),
-            count: r.take_count(),
+            clusterOf: r.take_u32(0),
+            x: r.take_f64(0),
+            y: r.take_f64(1),
+            count: r.take_u32(1),
           }
         } finally {
           r.free()
@@ -117,14 +120,14 @@ export function createWasmKernels(glue: typeof Glue): Kernels {
       return {
         level(zoom, cellPx = 2): LodLevel {
           if (!handle) throw new Error('LodComputer used after dispose()')
-          const r = handle.level(zoom, cellPx)
+          const r = handle.level(cellPx / Math.pow(2, zoom))
           try {
             return {
               zoom,
-              nodes: r.take_nodes(),
-              segEdge: r.take_seg_edge(),
-              segP0: r.take_seg_p0(),
-              segP1: r.take_seg_p1(),
+              nodes: r.take_u32(0),
+              segEdge: r.take_u32(1),
+              segP0: signed(r.take_u32(2)),
+              segP1: signed(r.take_u32(3)),
             }
           } finally {
             r.free()
@@ -161,16 +164,17 @@ export function createWasmKernels(glue: typeof Glue): Kernels {
             cell,
           )
           try {
+            const [cols, rows] = r.take_u32(0)
             return {
               win: { ...win },
               cell,
-              cols: r.cols,
-              rows: r.rows,
-              nodeStart: r.take_node_start(),
-              nodeItems: r.take_node_items(),
-              edgeStart: r.take_edge_start(),
-              edgeItems: r.take_edge_items(),
-              longEdges: r.take_long_edges(),
+              cols,
+              rows,
+              nodeStart: r.take_u32(1),
+              nodeItems: r.take_u32(2),
+              edgeStart: r.take_u32(3),
+              edgeItems: r.take_u32(4),
+              longEdges: r.take_u32(5),
             }
           } finally {
             r.free()

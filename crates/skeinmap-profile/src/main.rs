@@ -36,6 +36,15 @@ mod simplify;
 #[path = "../../skeinmap-wasm/src/table.rs"]
 mod table;
 
+/// `Math.pow(2, zoom)`: exact for integer zooms, as V8 is.
+fn pow2(zoom: f64) -> f64 {
+    if zoom == zoom.trunc() {
+        2f64.powi(zoom as i32)
+    } else {
+        2f64.powf(zoom)
+    }
+}
+
 // ── Scene ─────────────────────────────────────────────────────────────────────
 
 struct Scene {
@@ -184,7 +193,7 @@ fn root_lod_setup(s: &Scene) -> lod::Geometry {
 #[spanscope::trace(root)]
 fn root_lod_level(g: &lod::Geometry, zoom: f64) -> lod::Level {
     spanscope::attribute!("zoom", zoom);
-    g.level(zoom, 2.0)
+    g.level(2.0 / pow2(zoom))
 }
 
 #[spanscope::trace(root)]
@@ -232,7 +241,7 @@ fn root_cluster_setup(s: &Scene) -> cluster::Clusterer {
 
 #[spanscope::trace(root)]
 fn root_cluster_level(c: &cluster::Clusterer) -> cluster::Level {
-    c.level(6.0, 60.0)
+    c.level(60.0 / pow2(6.0))
 }
 
 fn profile(n: usize, iterations: usize, out: PathBuf) -> Result<(), Box<dyn Error>> {
@@ -327,7 +336,7 @@ fn digest(n: usize) -> Result<(), Box<dyn Error>> {
     let g = lod_geometry(&s);
     for z in zooms {
         for cell in [2.0, 7.0] {
-            let l = g.level(z, cell);
+            let l = g.level(cell / pow2(z));
             h.u32s(&l.nodes);
             h.u32s(&l.seg_edge);
             h.i32s(&l.seg_p0);
@@ -363,7 +372,7 @@ fn digest(n: usize) -> Result<(), Box<dyn Error>> {
     let mut h = Fnv::new();
     let set = path_set(&s);
     for z in zooms {
-        let tol = 0.5 / lod::pow2(z);
+        let tol = 0.5 / pow2(z);
         let mut keep = vec![7u8; s.unit_px.len()];
         simplify::simplify_paths(&s.unit_px, &s.unit_py, &s.path_start, &s.path_end, tol, &mut keep);
         h.bytes(&keep);
@@ -378,7 +387,7 @@ fn digest(n: usize) -> Result<(), Box<dyn Error>> {
     let c = clusterer(&s);
     for z in zooms {
         for cell in [20.0, 60.0] {
-            let l = c.level(z, cell);
+            let l = c.level(cell / pow2(z));
             h.u32s(&l.cluster_of);
             h.f64s(&l.x);
             h.f64s(&l.y);

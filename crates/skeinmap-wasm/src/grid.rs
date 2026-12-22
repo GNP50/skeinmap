@@ -51,6 +51,42 @@ fn js_max(a: f64, b: f64) -> f64 {
     }
 }
 
+// `Place::row_sides`: which sides of the window a node lies strictly beyond, whether it has
+// no position, whether it is left out of the node lists; the row is in the bits above
+// (rows stay within `MAX_GRID_CELLS`, 2^26).
+const LEFT: u32 = 1;
+const RIGHT: u32 = 2;
+const ABOVE: u32 = 4;
+const BELOW: u32 = 8;
+const NO_POSITION: u32 = 16;
+const NOT_LISTED: u32 = 32;
+const SIDE_BITS: u32 = 6;
+
+/// Where a node lies on the grid: its column and row, clamped to the window, and the flags
+/// above.
+#[derive(Clone, Copy)]
+struct Place {
+    col: u32,
+    row_sides: u32,
+}
+
+impl Place {
+    /// A missing node or a NaN coordinate: outside, and so is every edge it ends.
+    const NOWHERE: Place = Place {
+        col: 0,
+        row_sides: NO_POSITION | NOT_LISTED,
+    };
+    fn row(self) -> u32 {
+        self.row_sides >> SIDE_BITS
+    }
+    fn sides(self) -> u32 {
+        self.row_sides & (LEFT | RIGHT | ABOVE | BELOW)
+    }
+    fn cell(self, cols: usize) -> usize {
+        self.row() as usize * cols + self.col as usize
+    }
+}
+
 /// The grid over `win` with square cells `cell` wide. `edge_box` holds `[x0, y0, x1, y1]`
 /// per edge (NaN in slot 0: use the endpoints); empty means no boxes at all.
 #[allow(clippy::too_many_arguments)]
@@ -79,8 +115,6 @@ pub fn build_grid(
         x1: wx1,
         y1: wy1,
     } = win;
-    let px = |i: usize| proj_x.get(i).copied().unwrap_or(f64::NAN);
-    let py = |i: usize| proj_y.get(i).copied().unwrap_or(f64::NAN);
     // `Math.min(last, Math.max(0, v))` for a v that is not NaN.
     let clamp = |v: f64, last: f64| {
         if v < 0.0 {
@@ -91,39 +125,53 @@ pub fn build_grid(
             v
         }
     };
+    let col_of = |x: f64| clamp(((x - wx0) / cell).floor(), last_col) as u32;
+    let row_of = |y: f64| clamp(((y - wy0) / cell).floor(), last_row) as u32;
 
-    // Nodes: counting sort by cell.
-    let mut node_cell = vec![u32::MAX; node_count];
+    // Nodes: counting sort by cell. Every node keeps its clamped column and row and the
+    // sides of the window it lies beyond: a straight edge needs nothing else of its ends.
+    let mut places = Vec::with_capacity(node_count);
     let mut node_start = vec![0u32; cells + 1];
     let mut inside = 0usize;
     let node_items = {
         phase!("grid::build/nodes");
-        for (i, slot) in node_cell.iter_mut().enumerate() {
-            let (x, y) = (px(i), py(i));
-            if !(x >= wx0 && x < wx1 && y >= wy0 && y < wy1) {
-                continue;
+        for i in 0..node_count {
+            let (x, y) = match (proj_x.get(i), proj_y.get(i)) {
+                (Some(&x), Some(&y)) if !x.is_nan() && !y.is_nan() => (x, y),
+                _ => {
+                    places.push(Place::NOWHERE);
+                    continue;
+                }
+            };
+            let sides = u32::from(x < wx0) * LEFT
+                + u32::from(x > wx1) * RIGHT
+                + u32::from(y < wy0) * ABOVE
+                + u32::from(y > wy1) * BELOW;
+            let place = Place {
+                col: col_of(x),
+                row_sides: (row_of(y) << SIDE_BITS) + sides,
+            };
+            places.push(place);
+            // The right and bottom borders are outside for a node, inside for an edge.
+            if place.sides() == 0 && x < wx1 && y < wy1 {
+                node_start[place.cell(cols) + 1] += 1;
+                inside += 1;
+            } else {
+                places[i].row_sides |= NOT_LISTED;
             }
-            // Never negative here; clamped above: `x - wx0` can round up to the window width.
-            let cx = ((x - wx0) / cell).floor().min(last_col) as usize;
-            let cy = ((y - wy0) / cell).floor().min(last_row) as usize;
-            let c = cy * cols + cx;
-            *slot = c as u32;
-            node_start[c + 1] += 1;
-            inside += 1;
         }
         for c in 0..cells {
             node_start[c + 1] += node_start[c];
         }
         let mut node_items = vec![0u32; inside];
         let mut node_fill = node_start[..cells].to_vec();
-        for (i, &c) in node_cell.iter().enumerate() {
-            if c != u32::MAX {
-                let f = &mut node_fill[c as usize];
+        for (i, place) in places.iter().enumerate() {
+            if place.row_sides & NOT_LISTED == 0 {
+                let f = &mut node_fill[place.cell(cols)];
                 node_items[*f as usize] = i as u32;
                 *f += 1;
             }
         }
-        drop(node_cell);
         node_items
     };
 
@@ -139,41 +187,42 @@ pub fn build_grid(
         phase!("grid::build/edges.count");
         let count = &mut edge_start[1..];
         for e in 0..edge_count {
-            let (x0, y0, x1, y1);
             let slot0 = if edge_box.is_empty() {
                 Some(f64::NAN)
             } else {
                 edge_box.get(e * 4).copied()
             };
+            let (c0, r0, c1, r1);
             match slot0 {
                 // A box shorter than the edge list reads `undefined`, which fails every test.
                 None => continue,
-                Some(v) if !v.is_nan() => {
+                Some(x0) if !x0.is_nan() => {
                     let at = |k: usize| edge_box.get(e * 4 + k).copied().unwrap_or(f64::NAN);
-                    x0 = v;
-                    y0 = at(1);
-                    x1 = at(2);
-                    y1 = at(3);
+                    let (y0, x1, y1) = (at(1), at(2), at(3));
+                    // NaN coordinates fail every comparison.
+                    if !(x1 >= wx0 && x0 <= wx1 && y1 >= wy0 && y0 <= wy1) {
+                        continue;
+                    }
+                    (c0, r0, c1, r1) = (col_of(x0), row_of(y0), col_of(x1), row_of(y1));
                 }
                 Some(_) => {
-                    let from = edge_from[e] as usize;
-                    let to = edge_to.get(e).map_or(usize::MAX, |&t| t as usize);
-                    let (ax, bx, ay, by) = (px(from), px(to), py(from), py(to));
-                    x0 = if ax < bx { ax } else { bx };
-                    x1 = if ax < bx { bx } else { ax };
-                    y0 = if ay < by { ay } else { by };
-                    y1 = if ay < by { by } else { ay };
+                    let at = |i: Option<&u32>| i.and_then(|&i| places.get(i as usize)).copied();
+                    let a = at(edge_from.get(e)).unwrap_or(Place::NOWHERE);
+                    let b = at(edge_to.get(e)).unwrap_or(Place::NOWHERE);
+                    // Outside when both ends lie beyond the same side, or one is nowhere.
+                    if a.sides() & b.sides() != 0 || (a.row_sides | b.row_sides) & NO_POSITION != 0 {
+                        continue;
+                    }
+                    // Columns and rows grow with the coordinate, so the cells of the ends'
+                    // bounding box are the smallest and largest of the ends' cells.
+                    (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
+                    (r0, r1) = (a.row().min(b.row()), a.row().max(b.row()));
                 }
             }
-            // NaN coordinates fail every comparison below.
-            if !(x1 >= wx0 && x0 <= wx1 && y1 >= wy0 && y0 <= wy1) {
-                continue;
-            }
-            let c0 = clamp(((x0 - wx0) / cell).floor(), last_col) as i64;
-            let r0 = clamp(((y0 - wy0) / cell).floor(), last_row) as i64;
-            let c1 = clamp(((x1 - wx0) / cell).floor(), last_col) as i64;
-            let r1 = clamp(((y1 - wy0) / cell).floor(), last_row) as i64;
-            let (w, h) = (c1 - c0 + 1, r1 - r0 + 1);
+            let (w, h) = (
+                i64::from(c1) - i64::from(c0) + 1,
+                i64::from(r1) - i64::from(r0) + 1,
+            );
             if w * h > MAX_EDGE_CELLS {
                 long_edges.push(e as u32);
                 continue;
