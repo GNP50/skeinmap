@@ -48,3 +48,12 @@ export function mercatorInverse(ux: number, uy: number): [number, number] {
   const lat = (180 / Math.PI) * Math.atan(Math.sinh(n))
   return [lon, lat]
 }
+
+/** Mean radius of the Earth in metres, as MapLibre uses it. */
+const EARTH_RADIUS = 6371008.8
+
+/** Mercator units per metre at latitude `lat`: what a height is multiplied by to be in units. */
+export function mercatorUnitsPerMeter(lat: number): number {
+  const clamped = Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat))
+  return MERCATOR_WORLD / (2 * Math.PI * EARTH_RADIUS * Math.cos((clamped * Math.PI) / 180))
+}

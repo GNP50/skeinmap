@@ -34,7 +34,8 @@ the few cells around the pointer. Edges that would cover more than 64 cells — 
 across the view — are kept in a separate short list that every query checks.
 
 The grid is rebuilt when the zoom or the scene changes, or when the pointer leaves the
-window. Building it is one of the [kernels](./wasm.md), so it runs in WebAssembly once that
+window. In a pitched view positions do depend on the pan, so it is rebuilt at the first pick after
+any view change. Building it is one of the [kernels](./wasm.md), so it runs in WebAssembly once that
 is loaded. Nothing is built until the pointer first moves over the layer, and nothing at all
 when there are no tooltips, click handlers or `onHover`.
 
@@ -44,6 +45,8 @@ Rules:
   closest one wins. `hitRadius` defaults to 8.
 - An edge is hit within `hitRadius` pixels of its line or polyline; the closest segment
   wins.
+- With [elevations](./scene.md#elevation), an element drawn under the pointer wins over one that is
+  only near it, and of several drawn there the highest wins.
 - **Nodes win over edges.** Edges are only tested when no node is hit, so a node at the end
   of an edge is always reachable.
 - Hover is coalesced to one pick per animation frame however fast the pointer moves.

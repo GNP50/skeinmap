@@ -25,6 +25,11 @@ interface Scene {
   pathX?: Float64Array
   pathY?: Float64Array
 
+  // Optional: elevations (see below)
+  nodeZ?: Float64Array
+  edgeZ?: Float64Array // only orders the edges
+  pathZ?: Float64Array
+
   // Optional: path points already projected (see below)
   pathUnitX?: Float64Array
   pathUnitY?: Float64Array
@@ -71,7 +76,7 @@ b.edge(a, c, 2, [
 const scene = b.build()
 ```
 
-- `node(x, y, style?)` and `edge(from, to, style?, path?)` return the new index.
+- `node(x, y, style?, z?)` and `edge(from, to, style?, path?)` return the new index.
 - Capacity hints only avoid reallocations; growing past them is fine.
 - `build()` copies the arrays to their exact length. The builder can keep growing and
   build again, which is how an editor appends elements without starting over.
@@ -125,6 +130,35 @@ const scene = { ...base, pathX, pathY, pathUnitX, pathUnitY }
 
 `pathX/pathY` are still required: they give the point count, and `sceneBounds`, `fitScene`
 and non-Mercator adapters read them.
+
+## Elevation
+
+`nodeZ` gives each node an elevation: metres with a map adapter, world units in the standalone
+view. A missing or non-finite value is 0.
+
+```ts
+b.node(7.66, 45.98, 0, 4478) // x, y, style, z
+b.edge(a, c, 0, [
+  [7.66, 45.98, 4478],
+  [7.75, 46.02, 1608],
+]) // path points can carry one too: pathZ
+```
+
+It does two things:
+
+- **Stacking, in every view.** Nodes are drawn lowest first, so a higher node covers a lower one;
+  equal elevations keep index order. Picking follows: among nodes drawn under the pointer the
+  highest wins, and only when there is none does the closest one. Labels of the same priority
+  prefer the higher node. Edges are stacked the same way among themselves, by `edgeZ` when the
+  scene has it, else by the mean elevation of their path or of their two ends. All edges stay
+  under all nodes.
+- **Height, in a pitched view.** On a pitched MapLibre map, nodes and edges are lifted to their
+  elevation, with picking, labels and the hover outline. Path points without a `pathZ` climb
+  evenly from one node to the other. Metres are small next to a map: `elevationScale` (a
+  [layer option](./rendering.md#elevation)) exaggerates them.
+
+Elevations are read by `setScene`, not by `restyle`: after rewriting them in place, call
+`layer.setScene(scene)` with the same object. A cluster takes the elevation of its highest member.
 
 ## Coordinates and units
 

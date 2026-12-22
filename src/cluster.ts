@@ -9,6 +9,7 @@ import {
   type Kernels,
 } from './kernels/types'
 import { MERCATOR_WORLD, mercatorInverse } from './projection'
+import { finite } from './elevation'
 import type { Scene } from './scene'
 
 /**
@@ -45,7 +46,8 @@ export interface ClusterView {
    * unit positions, converted back). `nodeStyle` is 0 for a single node and 1 for a
    * cluster of several — rewrite it to style clusters your way. One edge (style 0, no
    * path) per unordered pair of distinct clusters joined by at least one visible edge,
-   * in order of the first such original edge, and in its direction.
+   * in order of the first such original edge, and in its direction. When the scene has
+   * elevations (`nodeZ`), a cluster has that of its highest member.
    */
   scene: Scene
   /** Members per cluster. */
@@ -207,6 +209,15 @@ function buildView(source: Scene, level: ClusterLevel, projection: 'mercator' | 
     edgeFrom: Uint32Array.from(from),
     edgeTo: Uint32Array.from(to),
     edgeStyle: new Uint8Array(edgeCount),
+  }
+
+  if (source.nodeZ) {
+    const nodeZ = new Float64Array(clusters).fill(-Infinity)
+    for (let i = 0; i < clusterOf.length; i++) {
+      const c = clusterOf[i]
+      if (c !== NO_CLUSTER) nodeZ[c] = Math.max(nodeZ[c], finite(source.nodeZ[i]))
+    }
+    scene.nodeZ = nodeZ
   }
 
   // Members as compressed rows, built on first use.

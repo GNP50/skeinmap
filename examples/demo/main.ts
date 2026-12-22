@@ -49,6 +49,7 @@ const box = {
   labels: $<HTMLInputElement>('#labels'),
   hideMinor: $<HTMLInputElement>('#hide-minor'),
   degreeColour: $<HTMLInputElement>('#degree-colour'),
+  elevation: $<HTMLInputElement>('#elevation'),
   arrows: $<HTMLInputElement>('#arrows'),
   clusters: $<HTMLInputElement>('#clusters'),
   worldCopies: $<HTMLInputElement>('#world-copies'),
@@ -410,6 +411,16 @@ function applyColours() {
   layer?.restyle()
 }
 
+/** Metres of elevation per link: exaggerated, to show at the scale of a continent. */
+const METRES_PER_LINK = 4000
+
+/** Elevations by degree: a flat view stacks by them, a pitched one lifts the nodes too. */
+function applyElevation() {
+  const d = data()
+  if (!d) return
+  d.scene.nodeZ = box.elevation.checked ? Float64Array.from(d.degree, (n) => n * METRES_PER_LINK) : undefined
+}
+
 /** Integer zoom of the view: one unit is `2^zoom` pixels, the unit of the cluster index. */
 const viewZoom = () => (adapter ? Math.max(0, Math.min(24, Math.floor(Math.log2(adapter.getViewport().k)))) : 0)
 
@@ -636,13 +647,9 @@ async function mount() {
       style: 'https://demotiles.maplibre.org/style.json',
       center: [11, 47],
       zoom: 3,
-      // The overlay is drawn flat: no pitch.
-      maxPitch: 0,
-      pitchWithRotate: false,
-      touchPitch: false,
       boxZoom: false,
     })
-    map.addControl(new maplibregl.NavigationControl({ showCompass: true, visualizePitch: false }))
+    map.addControl(new maplibregl.NavigationControl({ showCompass: true, visualizePitch: true }))
     fitScene(map, d.scene)
     adapter = maplibreAdapter(map)
     fit = () => fitScene(map, d.scene, { duration: 300 })
@@ -682,6 +689,7 @@ async function rebuild() {
   showImported = false
   importButton.textContent = 'Import GeoJSON'
   applyColours()
+  applyElevation()
   busyEl.hidden = true
   // A new layer rather than setScene(): the callbacks close over the dataset's lookups.
   await mount()
@@ -695,6 +703,7 @@ async function toggleImport() {
   if (showImported) imported ??= importedDataset()
   importButton.textContent = showImported ? 'Back to the synthetic graph' : 'Import GeoJSON'
   applyColours()
+  applyElevation()
   await mount()
   renderStats()
 }
@@ -770,6 +779,12 @@ box.worldCopies.addEventListener('change', () => layer?.setOptions({ worldCopies
 box.worker.addEventListener('change', () => void mount())
 box.arrows.addEventListener('change', () => layer?.restyle())
 box.degreeColour.addEventListener('change', applyColours)
+box.elevation.addEventListener('change', () => {
+  applyElevation()
+  rebuildClusterIndex()
+  if (clusterIndex) updateClusters(true)
+  else layer?.setScene(layer.scene)
+})
 box.hideMinor.addEventListener('change', () => {
   if (clusters) {
     rebuildClusterIndex()

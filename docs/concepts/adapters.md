@@ -66,6 +66,7 @@ interface Viewport {
   rotation?: number // radians, clockwise (screen y points down). Default 0
   dpr?: number // backing-store pixel ratio. Default window.devicePixelRatio
   zoom: number // the host's own zoom level, passed through to callbacks such as `scale`
+  camera?: ViewCamera // a pitched, perspective view (see below). Default: flat
 }
 ```
 
@@ -75,22 +76,42 @@ A position `u` in units is drawn at the container pixel
 p = R(rotation) · k · (u − center) + (width, height) / 2
 ```
 
-where `R(θ)` is the rotation matrix `[[cos θ, −sin θ], [sin θ, cos θ]]`. Every adapter's job
+(with a `camera`, its `x` / `y` replace the container's middle), where `R(θ)` is the rotation matrix `[[cos θ, −sin θ], [sin θ, cos θ]]`. Every adapter's job
 reduces to filling in `k`, `center` and `rotation` so that this formula matches the host.
 
 For the Mercator projection a unit is a pixel of a 256 px world at zoom 0:
 
 - **Leaflet** uses the same convention, so `k = 2^zoom` (`map.getZoomScale(zoom, 0)`), and
   the centre comes from the map's pixel origin.
-- **MapLibre** has a 512 px world at zoom 0, so `k = 2^(zoom + 1)`. The centre is the
-  container centre unprojected to longitude/latitude and projected with `mercatorUnit` —
-  which also honours map padding — and `rotation = −bearing` in radians.
+- **MapLibre** has a 512 px world at zoom 0, so `k = 2^(zoom + 1)`, and
+  `rotation = −bearing` in radians. It also fills in `camera` from the map's pitch, field of
+  view and padding, the centre being the map's own (`map.getCenter()`).
 - **The pan/zoom view** stores `center` and `k` directly; with the identity projection a
   unit is whatever your scene coordinates are.
 
 `zoom` is informational: the layer derives its own zoom levels from `k`. It is passed to
 the `scale` function so a curve like `zoomScale(view.zoom)` can use the host's familiar
 numbers.
+
+### Pitched views
+
+A host with a tilted, perspective view describes it with `camera`:
+
+```ts
+interface ViewCamera {
+  pitch: number // radians, 0 looks straight down
+  distance: number // from the camera to the centre, in CSS pixels
+  x?: number // container pixel at which the centre is drawn. Default: the middle
+  y?: number
+  elevation?: number // height of the centre, in units. Default 0
+}
+```
+
+With `(x, y) = R(rotation) · k · (u − center)` and a height of `h` pixels, a position is at depth
+`w = distance − y sin(pitch) − h cos(pitch)` and is drawn at
+`(x, y cos(pitch) − h sin(pitch)) · distance / w` from the camera's `x` / `y`. Heights come from the
+scene's [elevations](./scene.md#elevation), `elevationScale` times over. Radii and widths stay
+in pixels, whatever the depth.
 
 ## Writing an adapter
 
@@ -255,9 +276,11 @@ The adapter also has `setView(centerX, centerY, k?)`, `fitBounds(bounds, padding
 
 ## Known limits of the built-in adapters
 
-- **Pitch and globe** are not supported by the MapLibre adapter: the graph is drawn flat in
-  Web Mercator. Set `maxPitch: 0` and keep the map's Mercator projection; the adapter warns
-  once if it sees a pitch.
+- **The globe projection and camera roll** are not supported by the MapLibre adapter: keep the
+  map's Mercator projection.
+- The graph is drawn over the MapLibre map, so terrain and extruded buildings never hide it, and
+  nodes without an elevation stay at sea level rather than on the terrain.
+- The Leaflet adapter and the pan/zoom view are flat: there, elevations only order elements.
 - The Leaflet adapter supports any CRS, but only the default (EPSG:3857) is projected by the
   fast kernels; other CRSs go through `map.project` point by point, once per scene, and get
   no world copies.

@@ -28,7 +28,8 @@ considered at all:
 | `1`      | Normal                                                                                  |
 | `≤ 0`    | Only named when the view is sparse: when the nodes in view are no more than `maxLabels` |
 
-Higher priorities are placed first; ties keep scene order. A label whose box overlaps one
+Higher priorities are placed first; ties go to the node with the higher
+[elevation](./scene.md#elevation), then keep scene order. A label whose box overlaps one
 already placed is dropped for this frame.
 
 A typical scheme: `0` for filler nodes you never want to crowd the view, `1` for ordinary

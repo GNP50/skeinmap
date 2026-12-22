@@ -37,6 +37,8 @@ API reference: `npm run docs:api` builds it into `docs/api/`
   of the style table, and **arrowheads** for directed edges.
 - **Selection** in a box or a lasso (`queryBox`, `queryPolygon`); the standalone view has
   shift-drag box selection and keyboard navigation built in.
+- **Elevation** (`nodeZ`, GeoJSON altitudes): higher elements are drawn, picked and labelled over
+  lower ones, and a pitched MapLibre map lifts them to their height.
 - **Clustering** per zoom (`createClusterIndex`): grid clusters with counts, member lists and
   merged edges, as a scene you swap in.
 - **Interop and edge shapes**: GeoJSON import/export, graphology import, curved and parallel
@@ -177,7 +179,7 @@ import * as maplibregl from 'maplibre-gl'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import { addGraphLayer, fitScene } from 'skeinmap/maplibre'
 
-const map = new maplibregl.Map({ container: 'map', style: 'https://demotiles.maplibre.org/style.json', maxPitch: 0 })
+const map = new maplibregl.Map({ container: 'map', style: 'https://demotiles.maplibre.org/style.json' })
 const layer = addGraphLayer(map, { scene, styles })
 fitScene(map, scene)
 ```
@@ -365,16 +367,16 @@ Details, including the level-of-detail worker: [Bundlers and frameworks](docs/gu
 
 ## How it compares
 
-skeinmap does one thing: a large, flat node–link graph with interaction, on a map or on its
+skeinmap does one thing: a large node–link graph with interaction, on a map or on its
 own. Other libraries are better choices for other jobs.
 
-| Library                                                           | Choose it when                                                                                                                                                        | Compared with skeinmap                                                                                                                                                                                                                                                                                                                                            |
-| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [deck.gl](https://deck.gl)                                        | You need many layer types (heatmaps, hexagons, arcs, 3D extrusions, point clouds), 3D or pitched views, or GPU data filtering and transitions.                        | A far broader and more mature framework, with GPU-side data filtering and many extensions. skeinmap is much smaller and specialised to nodes and edges: edges by node index, label decluttering, tooltips, box and lasso selection, node clustering with merged edges, and a Canvas 2D fallback, and it drops into an existing Leaflet map as an ordinary layer.  |
-| [sigma.js](https://www.sigmajs.org) (with graphology)             | The graph is not geographic and you need layouts (ForceAtlas2 and others), graph algorithms, rich node and edge programs, or drag-and-drop editing.                   | sigma.js is the stronger tool for abstract graphs. Both draw per-node colours and sizes and directed edges; skeinmap has no layouts or graph model (it imports graphology graphs whose positions are already set), and its focus is geographic views, map adapters and very large, mostly static scenes.                                                          |
-| Leaflet's canvas renderer (`preferCanvas`), Leaflet.glify         | A few thousand features are enough, you want standard Leaflet layers (popups, editing plugins), or you only need points and lines in WebGL.                           | The canvas renderer keeps one object per feature and slows down past tens of thousands. Leaflet.glify draws points, lines and shapes in WebGL; skeinmap adds edges by node index, polylines, levels of detail, labels and a picking grid, and is not tied to Leaflet.                                                                                             |
-| [MapLibre GL](https://maplibre.org) GeoJSON or vector-tile layers | Data is very large or global and can be tiled (vector tiles), you want data-driven styling expressions, pitch and 3D, or the map's own collision-aware symbol labels. | Native layers scale further through tiling and integrate with the style; a GeoJSON source can cluster points natively. skeinmap is simpler for an in-memory graph that changes often: no tiling, restyle and filter by byte write, picking and selection by node index, clusters that keep edges between them. It does not support pitch or the globe projection. |
-| cosmos.gl / Cosmograph                                            | You want GPU force-directed layout and simulation of very large abstract graphs, or a ready-made graph exploration app.                                               | Those compute layouts on the GPU; skeinmap does not lay out anything and is oriented towards fixed (often geographic) positions on a map.                                                                                                                                                                                                                         |
+| Library                                                           | Choose it when                                                                                                                                                        | Compared with skeinmap                                                                                                                                                                                                                                                                                                                                           |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [deck.gl](https://deck.gl)                                        | You need many layer types (heatmaps, hexagons, arcs, 3D extrusions, point clouds), 3D models and depth, or GPU data filtering and transitions.                        | A far broader and more mature framework, with GPU-side data filtering and many extensions. skeinmap is much smaller and specialised to nodes and edges: edges by node index, label decluttering, tooltips, box and lasso selection, node clustering with merged edges, and a Canvas 2D fallback, and it drops into an existing Leaflet map as an ordinary layer. |
+| [sigma.js](https://www.sigmajs.org) (with graphology)             | The graph is not geographic and you need layouts (ForceAtlas2 and others), graph algorithms, rich node and edge programs, or drag-and-drop editing.                   | sigma.js is the stronger tool for abstract graphs. Both draw per-node colours and sizes and directed edges; skeinmap has no layouts or graph model (it imports graphology graphs whose positions are already set), and its focus is geographic views, map adapters and very large, mostly static scenes.                                                         |
+| Leaflet's canvas renderer (`preferCanvas`), Leaflet.glify         | A few thousand features are enough, you want standard Leaflet layers (popups, editing plugins), or you only need points and lines in WebGL.                           | The canvas renderer keeps one object per feature and slows down past tens of thousands. Leaflet.glify draws points, lines and shapes in WebGL; skeinmap adds edges by node index, polylines, levels of detail, labels and a picking grid, and is not tied to Leaflet.                                                                                            |
+| [MapLibre GL](https://maplibre.org) GeoJSON or vector-tile layers | Data is very large or global and can be tiled (vector tiles), you want data-driven styling expressions, pitch and 3D, or the map's own collision-aware symbol labels. | Native layers scale further through tiling and integrate with the style; a GeoJSON source can cluster points natively. skeinmap is simpler for an in-memory graph that changes often: no tiling, restyle and filter by byte write, picking and selection by node index, clusters that keep edges between them. It does not support the globe projection.         |
+| cosmos.gl / Cosmograph                                            | You want GPU force-directed layout and simulation of very large abstract graphs, or a ready-made graph exploration app.                                               | Those compute layouts on the GPU; skeinmap does not lay out anything and is oriented towards fixed (often geographic) positions on a map.                                                                                                                                                                                                                        |
 
 ## Benchmarks
 
@@ -440,8 +442,9 @@ levels exist. Methodology, repetitions and caveats are in the
 
 ## Known limitations
 
-- **MapLibre pitch and globe** are not supported: the graph is drawn flat in Web Mercator. Use
-  `maxPitch: 0` and the map's default projection.
+- **The MapLibre globe** and camera roll are not supported: use the map's default projection.
+- **No depth test in a pitched view**: elements are stacked by elevation, and always over the map,
+  so terrain and buildings do not hide them.
 - **32 styles** per table (nodes and edges each): the WebGL backend keeps the table in uniform
   arrays. Per-element colours and sizes cover continuous values.
 - **Per-element colours and sizes are merged by the level of detail**: a level keeps one node per

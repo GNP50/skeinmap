@@ -27,11 +27,25 @@ instanced draw calls, so the cost of a frame no longer grows with the number of 
   widths are exact. Dashed styles use the same 2 on / 4 off pattern as Canvas 2D.
 - **Styles** are uniform arrays of 32 entries indexed by the per-element style byte. A
   restyle re-uploads the bytes, never the positions.
-- **Draw order** follows the scene: all edges, then all nodes, each in index order. One
+- **Draw order** follows the scene: all edges, then all nodes, each lowest
+  [elevation](./scene.md#elevation) first and then in index order. One
   difference from Canvas 2D: where segments of a translucent style overlap, their opacity
   accumulates.
 
 `stats.instances` is the number of instances in the full scene: nodes plus edge segments.
+
+### Elevation
+
+On a pitched MapLibre map (any adapter that reports a [camera](./adapters.md#pitched-views)) the
+vertex shaders lift elements to their elevation; the Canvas 2D backend does the same on the CPU.
+
+```ts
+createGraphLayer(adapter, { scene, styles, elevationScale: 10 }) // heights × 10; default 1
+layer.setOptions({ elevationScale: 1 }) // a uniform: nothing is rebuilt
+```
+
+There is no depth test. A higher element covers a lower one even when the lower one is closer to
+the camera, which keeps what is drawn, picked and labelled consistent.
 
 ### Precision
 
@@ -65,6 +79,8 @@ The result is visually indistinguishable from the full scene at that zoom. Detai
   precision in a double (`lodFits`).
 - Elements restyled after their level was computed are drawn on top of it, so a selection
   cannot be binned away (see [Styles](./styles.md#restyle-setscene-redraw)).
+- Levels are binned on the ground. Through a camera, once the scene's range of elevations spans a
+  pixel or more, elements of one cell can come apart, so the full scene is drawn instead.
 - `lod: false` turns it off.
 
 Binning is one of the [kernels](./wasm.md): WebAssembly when loaded, TypeScript otherwise.

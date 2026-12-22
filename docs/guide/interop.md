@@ -44,6 +44,9 @@ The rules:
   attaches to a point that comes later in the collection. When no node matches, a node is
   created (style `endpointStyle`, `nodeFeature` entry -1) and indexed, so lines that meet
   at the same position share one created node. A snapped path end is moved onto its node.
+- A third coordinate is the [elevation](../concepts/scene.md#elevation) (`nodeZ`, `pathZ`); positions
+  without one are at 0. Matching a line end ignores it, except to choose between points stacked at
+  the same position: the closest in altitude wins.
 - Other geometries (`Polygon`, `GeometryCollection`, …) are skipped and counted in
   `skipped`. Positions with non-finite coordinates are dropped, and a line left with fewer
   than two positions is dropped.
@@ -63,11 +66,12 @@ const collection = sceneToGeoJSON(scene)
 
 Nodes become `Point` features with properties `{ index, style }`; edges become
 `LineString` features with `{ index, from, to, style }` (`from` / `to` are node indices),
-along the edge's path when it has one. Add your own properties to the features before
+along the edge's path when it has one. Coordinates include the elevation when the scene has any. Add your own properties to the features before
 serialising.
 
 The two directions round-trip: reading the export back gives the same nodes and edges, as
-long as every edge path starts and ends on its nodes and no two nodes share a position.
+long as every edge path starts and ends on its nodes and no two nodes share a position
+and elevation.
 
 ```ts
 const back = sceneFromGeoJSON(sceneToGeoJSON(scene), {
@@ -99,7 +103,8 @@ const { scene, nodeKeys, edgeKeys, nodeIndex } = sceneFromGraph(graph, {
 // a pick on node i → graph.getNodeAttributes(nodeKeys[i])
 ```
 
-Positions are read from numeric node attributes (`x` / `y` by default). Nodes without
+Positions are read from numeric node attributes (`x` / `y` by default, and `z` for the elevation
+when there is one). Nodes without
 finite coordinates are skipped, together with the edges touching them. Edges are straight;
 add paths with the helpers below if you need them. Any object with `forEachNode` and
 `forEachEdge` in graphology's shape works; `order` and `size` are used as capacity hints

@@ -33,9 +33,21 @@ export interface Canvas2dFrame {
   scale: number
   /** Absolute-pixel offsets at which the scene is drawn (world copies). Default `[[0, 0]]`. */
   copies?: readonly (readonly [number, number])[]
+  /** Drawing order (see `Stacking`); null or absent: index order. */
+  nodeOrder?: Uint32Array | null
+  edgeOrder?: Uint32Array | null
+  /**
+   * For a perspective view, where a point behind the camera has a NaN position: the visible
+   * part `[ax, ay, bx, by]` of straight edge `e` (`p` -1) or of its path segment `p`–`p + 1`.
+   */
+  clip?: ClipEdge | null
+  /** Draw over what is there instead of clearing first. */
+  keep?: boolean
   /** Scratch for the node level-of-detail bitmask, reused between frames. */
   scratch: { cells: Uint32Array }
 }
+
+export type ClipEdge = (e: number, p: number) => [number, number, number, number] | null
 
 /** `0xRRGGBBAA` as a CSS colour. */
 export function cssOfPacked(c: number): string {
@@ -68,7 +80,7 @@ const PAD = 64
 export function drawCanvas2d(f: Canvas2dFrame): number {
   const { ctx } = f
   ctx.setTransform(f.dpr, 0, 0, f.dpr, 0, 0)
-  ctx.clearRect(0, 0, f.width, f.height)
+  if (!f.keep) ctx.clearRect(0, 0, f.width, f.height)
   const copies = f.copies && f.copies.length > 0 ? f.copies : NO_COPIES
   let drawn = 0
   for (const [dx, dy] of copies) drawn += drawEdges(f, f.offX - dx, f.offY - dy)
@@ -91,10 +103,10 @@ function drawEdges(f: Canvas2dFrame, offX: number, offY: number): number {
   let lastEdgeStyle = -1
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
-  const starts = scene.edgePathStart
-  const ends = scene.edgePathEnd
   ctx.beginPath()
-  for (let e = 0; e < scene.edgeCount; e++) {
+  const order = f.edgeOrder
+  for (let k = 0; k < scene.edgeCount; k++) {
+    const e = order ? order[k] : k
     const si = scene.edgeStyle[e]
     if (si === HIDDEN) continue
     const routed = edgeBox !== undefined && isRouted(scene, e)
@@ -109,6 +121,11 @@ function drawEdges(f: Canvas2dFrame, offX: number, offY: number): number {
       ay = projY[scene.edgeFrom[e]] - offY
       bx = projX[scene.edgeTo[e]] - offX
       by = projY[scene.edgeTo[e]] - offY
+      if (f.clip && (ax !== ax || bx !== bx)) {
+        const seg = f.clip(e, -1)
+        if (!seg) continue
+        ;[ax, ay, bx, by] = seg
+      }
     }
     // Cheap rejection: both ends beyond the same side of the viewport.
     if ((ax < minX && bx < minX) || (ax > maxX && bx > maxX)) continue
@@ -132,24 +149,7 @@ function drawEdges(f: Canvas2dFrame, offX: number, offY: number): number {
     }
     drawn++
     if (routed) {
-      // Points dropped by the simplification mask, or closer than a pixel to the last
-      // one drawn, are skipped: a polyline traced at metre resolution is hundreds of
-      // sub-pixel segments once zoomed out.
-      const s0 = starts![e]
-      const s1 = ends![e]
-      let lx = projPX[s0] - offX
-      let ly = projPY[s0] - offY
-      ctx.moveTo(lx, ly)
-      for (let p = s0 + 1; p < s1; p++) {
-        const last = p === s1 - 1
-        if (!last && pathKeep && pathKeep[p] === 0) continue
-        const x = projPX[p] - offX
-        const y = projPY[p] - offY
-        if (!last && Math.abs(x - lx) + Math.abs(y - ly) < 1) continue
-        ctx.lineTo(x, y)
-        lx = x
-        ly = y
-      }
+      tracePath(ctx, scene, e, projPX, projPY, offX, offY, pathKeep, f.clip)
     } else {
       ctx.moveTo(ax, ay)
       ctx.lineTo(bx, by)
@@ -161,12 +161,52 @@ function drawEdges(f: Canvas2dFrame, offX: number, offY: number): number {
   return drawn
 }
 
+/** Add routed edge `e`'s polyline to the current path. */
+export function tracePath(
+  ctx: CanvasRenderingContext2D,
+  scene: Scene,
+  e: number,
+  projPX: Float64Array,
+  projPY: Float64Array,
+  offX: number,
+  offY: number,
+  pathKeep: Uint8Array | null,
+  clip?: ClipEdge | null,
+): void {
+  // Points dropped by the simplification mask, or closer than a pixel to the last
+  // one drawn, are skipped: a polyline traced at metre resolution is hundreds of
+  // sub-pixel segments once zoomed out.
+  const s0 = scene.edgePathStart![e]
+  const s1 = scene.edgePathEnd![e]
+  let lx = projPX[s0] - offX
+  let ly = projPY[s0] - offY
+  ctx.moveTo(lx, ly)
+  for (let p = s0 + 1; p < s1; p++) {
+    const last = p === s1 - 1
+    if (!last && !clip && pathKeep && pathKeep[p] === 0) continue
+    const x = projPX[p] - offX
+    const y = projPY[p] - offY
+    if (!last && Math.abs(x - lx) + Math.abs(y - ly) < 1) continue
+    if (clip && (x !== x || lx !== lx)) {
+      const seg = clip(e, p - 1)
+      if (seg) {
+        ctx.moveTo(seg[0], seg[1])
+        ctx.lineTo(seg[2], seg[3])
+      }
+    } else ctx.lineTo(x, y)
+    lx = x
+    ly = y
+  }
+}
+
 /** Arrowheads at the `to` end of edges whose style has `arrow`, tip on the node's rim. */
 function drawArrows(f: Canvas2dFrame, offX: number, offY: number): void {
   const { ctx, scene, styles, projX, projY, projPX, projPY, scale } = f
   if (!styles.edges.some((s) => s && (s.arrow ?? 0) > 0)) return
   const colors = scene.edgeColor
-  for (let e = 0; e < scene.edgeCount; e++) {
+  const order = f.edgeOrder
+  for (let k = 0; k < scene.edgeCount; k++) {
+    const e = order ? order[k] : k
     const si = scene.edgeStyle[e]
     if (si === HIDDEN) continue
     const s = styles.edges[si] ?? FALLBACK_EDGE_STYLE
@@ -175,15 +215,21 @@ function drawArrows(f: Canvas2dFrame, offX: number, offY: number): void {
     const to = scene.edgeTo[e]
     const tx = projX[to] - offX
     const ty = projY[to] - offY
-    if (tx < -PAD || ty < -PAD || tx > f.width + PAD || ty > f.height + PAD) continue
+    if (!(tx >= -PAD && ty >= -PAD && tx <= f.width + PAD && ty <= f.height + PAD)) continue
     let fx: number, fy: number
-    if (isRouted(scene, e)) {
-      const p = scene.edgePathEnd![e] - 2
+    const routed = isRouted(scene, e)
+    const p = routed ? scene.edgePathEnd![e] - 2 : -1
+    if (routed) {
       fx = projPX[p] - offX
       fy = projPY[p] - offY
     } else {
       fx = projX[scene.edgeFrom[e]] - offX
       fy = projY[scene.edgeFrom[e]] - offY
+    }
+    if (f.clip && fx !== fx) {
+      const seg = f.clip(e, p)
+      if (!seg) continue
+      ;[fx, fy] = seg
     }
     const dx = tx - fx
     const dy = ty - fy
@@ -218,6 +264,29 @@ function resetCells(f: Canvas2dFrame): void {
   else f.scratch.cells.fill(0, 0, cols * rows)
 }
 
+/**
+ * The same level of detail when nodes are stacked: which positions of `order` to draw. The
+ * cell is claimed from the top down, so the node left in it is the one that shows.
+ */
+function topmostPerCell(f: Canvas2dFrame, order: Uint32Array, offX: number, offY: number): Uint8Array {
+  const { scene, projX, projY } = f
+  const cols = Math.ceil(f.width / 2) + 1
+  const cells = f.scratch.cells
+  const draw = new Uint8Array(scene.nodeCount).fill(1)
+  for (let k = scene.nodeCount - 1; k >= 0; k--) {
+    const i = order[k]
+    const x = projX[i] - offX
+    const y = projY[i] - offY
+    if (scene.nodeStyle[i] === HIDDEN || !(x >= 0 && y >= 0 && x < f.width && y < f.height)) continue
+    if (packedOf(scene.nodeColor, i) !== 0 || (scene.nodeRadius && scene.nodeRadius[i] > 0)) continue
+    const c = ((y / 2) | 0) * cols + ((x / 2) | 0)
+    const bit = (1 << (scene.nodeStyle[i] & 31)) >>> 0
+    if ((cells[c] & bit) !== 0) draw[k] = 0
+    else cells[c] = (cells[c] | bit) >>> 0
+  }
+  return draw
+}
+
 function drawNodes(f: Canvas2dFrame, offX: number, offY: number): number {
   const { ctx, scene, styles, projX, projY, scale } = f
   const minX = -PAD
@@ -233,6 +302,8 @@ function drawNodes(f: Canvas2dFrame, offX: number, offY: number): number {
   let drawn = 0
   let lastNodeStyle = -1
   let open = false
+  const order = f.nodeOrder
+  const top = order ? topmostPerCell(f, order, offX, offY) : null
   const flush = () => {
     if (!open) return
     const s = styles.nodes[lastNodeStyle] ?? FALLBACK_NODE_STYLE
@@ -245,7 +316,9 @@ function drawNodes(f: Canvas2dFrame, offX: number, offY: number): number {
     }
     open = false
   }
-  for (let i = 0; i < scene.nodeCount; i++) {
+  for (let k = 0; k < scene.nodeCount; k++) {
+    if (top && top[k] === 0) continue
+    const i = order ? order[k] : k
     const si = scene.nodeStyle[i]
     if (si === HIDDEN) continue
     const x = projX[i] - offX
@@ -254,7 +327,7 @@ function drawNodes(f: Canvas2dFrame, offX: number, offY: number): number {
     const ownColor = packedOf(colors, i)
     const ownRadius = radii ? radii[i] : 0
     const own = ownColor !== 0 || ownRadius > 0
-    if (!own && x >= 0 && y >= 0 && x < f.width && y < f.height) {
+    if (!top && !own && x >= 0 && y >= 0 && x < f.width && y < f.height) {
       const c = ((y / 2) | 0) * cols + ((x / 2) | 0)
       const bit = (1 << (si & 31)) >>> 0
       if ((cells[c] & bit) !== 0) continue

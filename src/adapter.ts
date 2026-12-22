@@ -20,15 +20,33 @@ export interface Viewport {
   height: number
   /** Pixels per unit. For a Mercator map this is `2^zoom` in Leaflet's convention. */
   k: number
-  /** Unit coordinates of the container's centre. */
+  /** Unit coordinates of the container's centre (or of the camera's `x` / `y`). */
   centerX: number
   centerY: number
   /** Screen rotation in radians, clockwise (screen y points down). Default 0. */
   rotation?: number
+  /** Perspective, for a host that can be pitched. Default: none, a flat view. */
+  camera?: ViewCamera
   /** Device pixel ratio for the backing store. Default `window.devicePixelRatio`. */
   dpr?: number
   /** The host's own zoom level, passed through to callbacks (informational). */
   zoom: number
+}
+
+/**
+ * A tilted perspective view, looking at the viewport's centre. Without one the scene is
+ * drawn flat and elevations only order it.
+ */
+export interface ViewCamera {
+  /** Tilt in radians: 0 looks straight down. */
+  pitch: number
+  /** Distance from the camera to the centre, in CSS pixels. */
+  distance: number
+  /** Container pixel at which the centre is drawn. Default: the container's middle. */
+  x?: number
+  y?: number
+  /** Height of the centre, in units (metres × `mercatorUnitsPerMeter` on a map). Default 0. */
+  elevation?: number
 }
 
 /** What the layer hands an adapter to put into the page. */
