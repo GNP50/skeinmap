@@ -22,9 +22,17 @@ export { HIDDEN, SceneBuilder, emptyScene, isRouted, rgba, sceneBounds, validate
 export type { Bounds, Scene, SceneBuilderOptions } from './scene'
 export { FALLBACK_EDGE_STYLE, FALLBACK_NODE_STYLE, MAX_STYLES, packColor, parseCssColor } from './styles'
 export type { EdgeStyle, NodeStyle, Rgba, SceneStyles } from './styles'
-export { IDENTITY, MAX_MERCATOR_LAT, MERCATOR, MERCATOR_WORLD, mercatorInverse, mercatorUnit } from './projection'
+export {
+  IDENTITY,
+  MAX_MERCATOR_LAT,
+  MERCATOR,
+  MERCATOR_WORLD,
+  mercatorInverse,
+  mercatorUnit,
+  mercatorUnitsPerMeter,
+} from './projection'
 export type { Projection } from './projection'
-export type { AdapterEvents, LayerElements, MapAdapter, Viewport } from './adapter'
+export type { AdapterEvents, LayerElements, MapAdapter, ViewCamera, Viewport } from './adapter'
 export { createPanZoomAdapter } from './adapters/panzoom'
 export type { PanZoomAdapter, PanZoomOptions } from './adapters/panzoom'
 export { placeLabels } from './labels'

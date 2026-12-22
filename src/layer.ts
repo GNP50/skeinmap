@@ -1,11 +1,13 @@
 import type { AdapterEvents, LayerElements, MapAdapter, Viewport } from './adapter'
+import { anchorOf, cameraOf, clipSegment, groundReach, type Camera, type ViewPoint } from './camera'
+import { finite, gather, pathElevations, stackingOf, type Stacking } from './elevation'
 import { SceneGrid, segmentDistance2 } from './grid'
 import { kernels, onKernelsChange } from './kernels/index'
 import { lodFits, type GridBuilder, type LodGeometry, type LodLevel, type Simplifier } from './kernels/types'
 import { placeLabels, type LabelCandidate } from './labels'
 import { createLodProvider, type LodProvider } from './lod/provider'
-import { MERCATOR_WORLD } from './projection'
-import { baseRadius, baseWidth, drawCanvas2d } from './render/canvas2d'
+import { MERCATOR_WORLD, mercatorUnitsPerMeter } from './projection'
+import { baseRadius, baseWidth, drawCanvas2d, tracePath, type ClipEdge } from './render/canvas2d'
 import { createGlRenderer, type GlRenderer, type InstanceSubset } from './render/webgl'
 import { HIDDEN, emptyScene, isRouted, type Scene } from './scene'
 import type { SceneStyles } from './styles'
@@ -19,6 +21,9 @@ import type { SceneStyles } from './styles'
  * once per zoom: they do not change when the view pans, so a pan only shifts the offset
  * everything is drawn and hit-tested at. The WebGL backend does the multiply on the GPU
  * and needs absolute pixels only for picking and labels.
+ *
+ * A view with a camera (a pitched map) has no such pan-invariant positions: the same
+ * arrays then hold container pixels, recomputed whenever the view changes.
  *
  * @module
  */
@@ -57,6 +62,11 @@ export interface GraphLayerOptions {
   /** Multiplies every radius and width — a number, or a function of the view (for
    *  example {@link zoomScale}). Default 1. */
   scale?: number | ((view: Viewport) => number)
+  /**
+   * Multiplies the scene's elevations in a view with a camera (a pitched map), where
+   * metres are often too small to see. Default 1.
+   */
+  elevationScale?: number
   /** `auto` (default) uses WebGL2 when available and Canvas 2D otherwise. */
   renderer?: 'auto' | 'webgl' | 'canvas'
   /** Pick radius in pixels around a node's disc and along an edge. Default 8. */
@@ -267,6 +277,11 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   let unitPX: Float64Array = new Float64Array(0)
   let unitPY: Float64Array = new Float64Array(0)
   let unitPAdopted = false
+  /** Heights in units, null without elevations; `unitZSpan` is highest minus lowest. */
+  let unitZ: Float64Array | null = null
+  let unitPZ: Float64Array | null = null
+  let unitZSpan = 0
+  let stacking: Stacking = { nodeZ: null, edgeZ: null, nodeOrder: null, edgeOrder: null }
   let unitScene: Scene | null = null
   let unitBounds: [number, number, number, number] = [0, 0, MERCATOR_WORLD, MERCATOR_WORLD]
   let projX: Float64Array = new Float64Array(0)
@@ -277,6 +292,9 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   let projScene: Scene | null = null
   let projK = Number.NaN
   let projRot = Number.NaN
+  let projCamera = ''
+  /** Set when the camera has points behind it: their positions are NaN. */
+  let clip: ClipEdge | null = null
   let grid: SceneGrid | null = null
   let gridBuilder: GridBuilder | null = null
   let gridBuilderScene: Scene | null = null
@@ -351,32 +369,164 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       grow(unitPX, unitPY, pn)
       unitBounds = x0 === Infinity ? [0, 0, 1, 1] : [x0, y0, Math.max(x1, x0 + 1e-9), Math.max(y1, y0 + 1e-9)]
     }
+    projectHeights()
     unitScene = scene
   }
 
-  /** Absolute pixels at the view's scale and rotation (CPU side: 2D, picking, labels). */
-  const projectAbs = (view: Viewport) => {
-    const rot = view.rotation ?? 0
-    if (projScene === scene && projK === view.k && projRot === rot) return
-    projectUnits()
-    const k = view.k
-    const cos = Math.cos(rot) * k
-    const sin = Math.sin(rot) * k
+  const projectHeights = () => {
+    const pathZ = pathElevations(scene)
+    stacking = stackingOf(scene, pathZ)
+    const mercator = adapter.projection.kind === 'mercator'
+    let lo = 0
+    let hi = 0
+    const toUnits = (zs: Float64Array | null, lat: Float64Array | undefined): Float64Array | null => {
+      if (!zs || !lat) return null
+      const out = new Float64Array(zs.length)
+      for (let i = 0; i < zs.length; i++) {
+        const z = mercator ? zs[i] * finite(mercatorUnitsPerMeter(lat[i])) : zs[i]
+        out[i] = z
+        if (z < lo) lo = z
+        if (z > hi) hi = z
+      }
+      return out
+    }
+    unitZ = toUnits(stacking.nodeZ, scene.nodeY)
+    unitPZ = toUnits(pathZ, scene.pathY)
+    unitZSpan = hi - lo
+  }
+
+  const zScaleOf = () => opts.elevationScale ?? 1
+
+  /** The view's camera, or null when the picture would be the flat one anyway. */
+  const cameraFor = (view: Viewport): Camera | null =>
+    view.camera && (view.camera.pitch !== 0 || unitZSpan * zScaleOf() !== 0) ? cameraOf(view, zScaleOf()) : null
+
+  /** Container pixels through the camera; NaN behind it. */
+  const projectCamera = (view: Viewport, cam: Camera) => {
+    const c = view.camera!
+    const key = [
+      ...[view.k, view.rotation, view.centerX, view.centerY, view.width, view.height, zScaleOf()],
+      ...[c.pitch, c.distance, c.x, c.y, c.elevation],
+    ].join()
+    if (projScene === scene && projCamera === key) return
     const n = scene.nodeCount
+    const pn = scene.pathX?.length ?? 0
+    let behind = false
+    const v: ViewPoint = { x: 0, y: 0, w: 0 }
+    const run = (
+      count: number,
+      [ux, uy, uz]: [Float64Array, Float64Array, Float64Array | null],
+      ox: Float64Array,
+      oy: Float64Array,
+    ) => {
+      for (let i = 0; i < count; i++) {
+        cam.toView(ux[i], uy[i], uz ? uz[i] : 0, v)
+        const visible = v.w >= cam.near
+        if (!visible) behind = true
+        ox[i] = visible ? cam.screenX(v.x, v.w) : Number.NaN
+        oy[i] = visible ? cam.screenY(v.y, v.w) : Number.NaN
+      }
+    }
+    run(n, [unitX, unitY, unitZ], projX, projY)
+    run(pn, [unitPX, unitPY, unitPZ], projPX, projPY)
+    clip = behind
+      ? (e, p) => {
+          const a: ViewPoint = { x: 0, y: 0, w: 0 }
+          const b: ViewPoint = { x: 0, y: 0, w: 0 }
+          if (p < 0) {
+            const i = scene.edgeFrom[e]
+            const j = scene.edgeTo[e]
+            cam.toView(unitX[i], unitY[i], unitZ ? unitZ[i] : 0, a)
+            cam.toView(unitX[j], unitY[j], unitZ ? unitZ[j] : 0, b)
+          } else {
+            cam.toView(unitPX[p], unitPY[p], unitPZ ? unitPZ[p] : 0, a)
+            cam.toView(unitPX[p + 1], unitPY[p + 1], unitPZ ? unitPZ[p + 1] : 0, b)
+          }
+          return clipSegment(cam, a, b)
+        }
+      : null
+    boxEdges()
+    projScene = scene
+    projCamera = key
+    projK = Number.NaN
+    grid = null
+  }
+
+  /** Boxes of the edges the hit-test grid cannot index by their two nodes: routed edges
+   *  (a path can bow far outside the chord) and straight ones cut by the camera. */
+  const boxEdges = () => {
+    const pn = scene.pathX?.length ?? 0
+    if (pn === 0 && !clip) {
+      edgeBox = undefined
+      return
+    }
+    if (!edgeBox || edgeBox.length < scene.edgeCount * 4) edgeBox = new Float64Array(scene.edgeCount * 4)
+    let x0 = 0,
+      y0 = 0,
+      x1 = 0,
+      y1 = 0
+    const grow = (x: number, y: number) => {
+      if (x < x0) x0 = x
+      if (x > x1) x1 = x
+      if (y < y0) y0 = y
+      if (y > y1) y1 = y
+    }
+    const growBy = (seg: [number, number, number, number] | null) => {
+      if (!seg) return
+      grow(seg[0], seg[1])
+      grow(seg[2], seg[3])
+    }
+    for (let e = 0; e < scene.edgeCount; e++) {
+      x0 = y0 = Infinity
+      x1 = y1 = -Infinity
+      if (isRouted(scene, e)) {
+        const s1 = scene.edgePathEnd![e]
+        for (let p = scene.edgePathStart![e]; p < s1; p++) {
+          grow(projPX[p], projPY[p])
+          if (clip && p + 1 < s1 && Number.isNaN(projPX[p] + projPX[p + 1])) growBy(clip(e, p))
+        }
+      } else if (clip && Number.isNaN(projX[scene.edgeFrom[e]] + projX[scene.edgeTo[e]])) {
+        growBy(clip(e, -1))
+      }
+      // A straight edge in full view, or nothing to see: NaN, "use the two nodes".
+      edgeBox[e * 4] = x0 === Infinity && !isRouted(scene, e) ? Number.NaN : x0
+      edgeBox[e * 4 + 1] = y0
+      edgeBox[e * 4 + 2] = x1
+      edgeBox[e * 4 + 3] = y1
+    }
+  }
+
+  /** Absolute pixels at the view's scale and rotation (CPU side: 2D, picking, labels);
+   *  container pixels when it has a camera. */
+  const projectAbs = (view: Viewport) => {
+    projectUnits()
+    const n = scene.nodeCount
+    const pn = scene.pathX?.length ?? 0
     if (projX.length < n) {
       projX = new Float64Array(n)
       projY = new Float64Array(n)
+      projScene = null
     }
+    if (projPX.length < pn) {
+      projPX = new Float64Array(pn)
+      projPY = new Float64Array(pn)
+      projScene = null
+    }
+    const cam = cameraFor(view)
+    if (cam) {
+      projectCamera(view, cam)
+      return
+    }
+    const rot = view.rotation ?? 0
+    if (projScene === scene && projK === view.k && projRot === rot) return
+    const k = view.k
+    const cos = Math.cos(rot) * k
+    const sin = Math.sin(rot) * k
     for (let i = 0; i < n; i++) {
       const ux = unitX[i]
       const uy = unitY[i]
       projX[i] = cos * ux - sin * uy
       projY[i] = sin * ux + cos * uy
-    }
-    const pn = scene.pathX?.length ?? 0
-    if (projPX.length < pn) {
-      projPX = new Float64Array(pn)
-      projPY = new Float64Array(pn)
     }
     for (let i = 0; i < pn; i++) {
       const ux = unitPX[i]
@@ -384,49 +534,24 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       projPX[i] = cos * ux - sin * uy
       projPY[i] = sin * ux + cos * uy
     }
-    // Routed edges: their polyline's box — a path can bow far outside the chord.
-    if (pn > 0) {
-      if (!edgeBox || edgeBox.length < scene.edgeCount * 4) edgeBox = new Float64Array(scene.edgeCount * 4)
-      for (let e = 0; e < scene.edgeCount; e++) {
-        if (!isRouted(scene, e)) {
-          edgeBox[e * 4] = Number.NaN
-          continue
-        }
-        let x0 = Infinity,
-          y0 = Infinity,
-          x1 = -Infinity,
-          y1 = -Infinity
-        for (let p = scene.edgePathStart![e]; p < scene.edgePathEnd![e]; p++) {
-          const x = projPX[p]
-          const y = projPY[p]
-          if (x < x0) x0 = x
-          if (x > x1) x1 = x
-          if (y < y0) y0 = y
-          if (y > y1) y1 = y
-        }
-        edgeBox[e * 4] = x0
-        edgeBox[e * 4 + 1] = y0
-        edgeBox[e * 4 + 2] = x1
-        edgeBox[e * 4 + 3] = y1
-      }
-    } else {
-      edgeBox = undefined
-    }
+    clip = null
+    boxEdges()
     projScene = scene
     projK = view.k
     projRot = rot
+    projCamera = ''
     grid = null
   }
 
   /** Absolute pixel of the container's top-left corner. */
   const offsetOf = (view: Viewport): [number, number] => {
+    projectUnits()
+    if (cameraFor(view)) return [0, 0]
+    const [ax, ay] = anchorOf(view)
     const rot = view.rotation ?? 0
     const cos = Math.cos(rot) * view.k
     const sin = Math.sin(rot) * view.k
-    return [
-      cos * view.centerX - sin * view.centerY - view.width / 2,
-      sin * view.centerX + cos * view.centerY - view.height / 2,
-    ]
+    return [cos * view.centerX - sin * view.centerY - ax, sin * view.centerX + cos * view.centerY - ay]
   }
 
   const scaleOf = (view: Viewport): number => {
@@ -440,7 +565,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   /** Unit x offsets of the world copies in view (Mercator only, `worldCopies` on). */
   const copiesOf = (view: Viewport): number[] => {
     if (!opts.worldCopies || adapter.projection.kind !== 'mercator') return [0]
-    const reach = Math.hypot(view.width, view.height) / 2 / view.k
+    const reach = groundReach(view)
     const first = Math.floor((view.centerX - reach) / MERCATOR_WORLD)
     const last = Math.floor((view.centerX + reach) / MERCATOR_WORLD)
     const out: number[] = []
@@ -456,12 +581,18 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     return [Math.cos(rot) * view.k * dx, Math.sin(rot) * view.k * dx]
   }
 
-  /** The absolute-pixel shift of the world copy under absolute pixel `(x, y)`. */
-  const copyShiftAt = (view: Viewport, x: number, y: number): [number, number] => {
-    if (!opts.worldCopies || adapter.projection.kind !== 'mercator') return [0, 0]
+  /** The view in which the main world is drawn where `view` has the copy `dx` units off. */
+  const copyView = (view: Viewport, dx: number): Viewport => (dx === 0 ? view : { ...view, centerX: view.centerX - dx })
+
+  /** Unit x offsets of the world copies that can be under container pixel `(cx, cy)`. */
+  const copiesAt = (view: Viewport, cx: number, cy: number): number[] => {
+    if (!opts.worldCopies || adapter.projection.kind !== 'mercator') return [0]
+    const [offX, offY] = offsetOf(view)
+    // Through a camera, a lifted element is not over its own ground: try them all.
+    if (cameraFor(view)) return copiesOf(view)
     const rot = view.rotation ?? 0
-    const ux = (Math.cos(rot) * x + Math.sin(rot) * y) / view.k
-    return absShift(view, Math.floor(ux / MERCATOR_WORLD) * MERCATOR_WORLD)
+    const ux = (Math.cos(rot) * (cx + offX) + Math.sin(rot) * (cy + offY)) / view.k
+    return [Math.floor(ux / MERCATOR_WORLD) * MERCATOR_WORLD]
   }
 
   const lodOptions = (): LodOptions | null => {
@@ -473,6 +604,9 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   let lod: LodProvider | null = null
   let lodSceneId = 0
   let lodStyles: { node: Uint8Array; edge: Uint8Array } | null = null
+  /** With elevations, levels are binned over the scene listed from the top down: the first
+   *  element of a cell is kept, and that must be the one that shows. */
+  let lodOrder: { nodes: Uint32Array; edges: Uint32Array } | null = null
   const lodPending = new Set<number>()
   let lastLevel: number | null = null
 
@@ -504,6 +638,27 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       unitPY: scene.pathX ? unitPY : undefined,
       bounds: unitBounds,
     }
+    lodOrder = null
+    if (stacking.nodeOrder || stacking.edgeOrder) {
+      const topDown = (order: Uint32Array | null, n: number) =>
+        order ? order.slice().reverse() : Uint32Array.from({ length: n }, (_, i) => n - 1 - i)
+      const nodes = topDown(stacking.nodeOrder, scene.nodeCount)
+      const edges = topDown(stacking.edgeOrder, scene.edgeCount)
+      const rank = new Uint32Array(nodes.length)
+      for (let k = 0; k < nodes.length; k++) rank[nodes[k]] = k
+      const { edgePathStart, edgePathEnd } = geometry
+      const n = nodes.length
+      const m = edges.length
+      geometry.unitX = gather(new Float64Array(n), unitX, nodes)
+      geometry.unitY = gather(new Float64Array(n), unitY, nodes)
+      geometry.nodeStyle = gather(new Uint8Array(n), scene.nodeStyle, nodes)
+      geometry.edgeFrom = gather(new Uint32Array(m), rank, gather(new Uint32Array(m), scene.edgeFrom, edges))
+      geometry.edgeTo = gather(new Uint32Array(m), rank, gather(new Uint32Array(m), scene.edgeTo, edges))
+      geometry.edgeStyle = gather(new Uint8Array(m), scene.edgeStyle, edges)
+      geometry.edgePathStart = edgePathStart && gather(new Uint32Array(m), edgePathStart, edges)
+      geometry.edgePathEnd = edgePathEnd && gather(new Uint32Array(m), edgePathEnd, edges)
+      lodOrder = { nodes, edges }
+    }
     lod.setGeometry(lodSceneId, geometry)
   }
 
@@ -519,6 +674,16 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   function onLodLevel(sceneId: number, level: LodLevel) {
     if (!gl || sceneId !== lodSceneId) return
     lodPending.delete(level.zoom)
+    if (lodOrder) {
+      const { nodes, edges } = lodOrder
+      level = {
+        zoom: level.zoom,
+        nodes: level.nodes.map((k) => nodes[k]).reverse(),
+        segEdge: level.segEdge.map((k) => edges[k]).reverse(),
+        segP0: level.segP0.slice().reverse(),
+        segP1: level.segP1.slice().reverse(),
+      }
+    }
     // A level that barely shrinks the scene is not worth a second copy on the GPU.
     const size = level.nodes.length + level.segEdge.length
     gl.setLevel(level.zoom, size < gl.fullSize * 0.6 ? level : null)
@@ -530,9 +695,16 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   const refreshOverlay = () => {
     if (!gl || !lodStyles) return
     const nodes: number[] = []
-    for (let i = 0; i < scene.nodeCount; i++) if (scene.nodeStyle[i] !== lodStyles.node[i]) nodes.push(i)
+    const { nodeOrder, edgeOrder } = stacking
+    for (let k = 0; k < scene.nodeCount; k++) {
+      const i = nodeOrder ? nodeOrder[k] : k
+      if (scene.nodeStyle[i] !== lodStyles.node[i]) nodes.push(i)
+    }
     const edges: number[] = []
-    for (let e = 0; e < scene.edgeCount; e++) if (scene.edgeStyle[e] !== lodStyles.edge[e]) edges.push(e)
+    for (let k = 0; k < scene.edgeCount; k++) {
+      const e = edgeOrder ? edgeOrder[k] : k
+      if (scene.edgeStyle[e] !== lodStyles.edge[e]) edges.push(e)
+    }
     if (nodes.length + edges.length > (scene.nodeCount + scene.edgeCount) * 0.05) {
       // A wholesale restyle: re-bin rather than drawing most of the scene twice.
       startLod()
@@ -572,9 +744,10 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   }
 
   const nodeRadius = (i: number, scale: number) => Math.max(1, baseRadius(scene, styles, i) * scale)
-  let hoverShift: [number, number] = [0, 0]
+  /** Unit x offset of the world copy the hovered element was picked on. */
+  let hoverCopy = 0
 
-  const drawLabels = (c: CanvasRenderingContext2D, view: Viewport, offX: number, offY: number, scale: number) => {
+  const drawLabels = (c: CanvasRenderingContext2D, view: Viewport, scale: number) => {
     const label = opts.nodeLabel
     if (!label || opts.labels === false) return
     const maxLabels = opts.maxLabels ?? 220
@@ -582,13 +755,13 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     const prio = opts.labelPriority
     let cand: number[] = []
     const important: number[] = []
-    // Candidates as (node, copy) pairs: a node near a world-copy seam can be in view twice.
-    const shifts = copiesOf(view).map((dx) => absShift(view, dx))
-    let candShift: number[] = []
-    const importantShift: number[] = []
-    for (let k = 0; k < shifts.length; k++) {
-      const ox = offX - shifts[k][0]
-      const oy = offY - shifts[k][1]
+    // Candidates with their positions: a node near a world-copy seam can be in view twice.
+    let candAt: number[] = []
+    const importantAt: number[] = []
+    for (const dx of copiesOf(view)) {
+      const v = copyView(view, dx)
+      projectAbs(v)
+      const [ox, oy] = offsetOf(v)
       for (let i = 0; i < scene.nodeCount; i++) {
         const x = projX[i] - ox
         const y = projY[i] - oy
@@ -596,17 +769,17 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
         if (scene.nodeStyle[i] === HIDDEN) continue
         if (cand.length <= maxCand) {
           cand.push(i)
-          candShift.push(k)
+          candAt.push(x, y)
         }
         if (prio && important.length < maxCand && prio(i) >= 2) {
           important.push(i)
-          importantShift.push(k)
+          importantAt.push(x, y)
         }
       }
     }
     if (cand.length > maxCand) {
       cand = important
-      candShift = importantShift
+      candAt = importantAt
     }
     const font = opts.labelFont ?? DEFAULT_FONT
     const sparse = cand.length <= maxLabels
@@ -614,7 +787,6 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     let measuredFont = ''
     for (let ci = 0; ci < cand.length; ci++) {
       const i = cand[ci]
-      const [sx, sy] = shifts[candShift[ci]]
       const p = prio ? prio(i) : 1
       if (p <= 0 && !sparse) continue
       const text = label(i)
@@ -634,13 +806,16 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       }
       list.push({
         id: i,
-        x: projX[i] - offX + sx,
-        baseline: projY[i] - offY + sy - nodeRadius(i, scale) - 5,
+        x: candAt[ci * 2],
+        baseline: candAt[ci * 2 + 1] - nodeRadius(i, scale) - 5,
         width: w,
         priority: p,
       })
     }
     if (list.length === 0) return
+    // Ties in priority go to the first: the label of the node on top.
+    const nodeZ = stacking.nodeZ
+    if (nodeZ) list.sort((a, b) => nodeZ[b.id] - nodeZ[a.id])
     const placed = placeLabels(list, {
       width: view.width,
       height: view.height,
@@ -668,10 +843,19 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     }
   }
 
-  const drawHover = (c: CanvasRenderingContext2D, baseOffX: number, baseOffY: number, scale: number) => {
+  /** Ends of straight edge `e` less an offset, cut by the camera; NaN when out of sight. */
+  const straightEdge = (e: number, offX: number, offY: number): [number, number, number, number] => {
+    const a = scene.edgeFrom[e]
+    const b = scene.edgeTo[e]
+    const cut = clip && Number.isNaN(projX[a] + projX[b]) ? clip(e, -1) : null
+    return cut ?? [projX[a] - offX, projY[a] - offY, projX[b] - offX, projY[b] - offY]
+  }
+
+  const drawHover = (c: CanvasRenderingContext2D, baseView: Viewport, scale: number) => {
     if (hoverNode < 0 && hoverEdge < 0) return
-    const offX = baseOffX - hoverShift[0]
-    const offY = baseOffY - hoverShift[1]
+    const view = copyView(baseView, hoverCopy)
+    projectAbs(view)
+    const [offX, offY] = offsetOf(view)
     const palette = colors()
     c.lineCap = 'round'
     c.lineJoin = 'round'
@@ -680,12 +864,11 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       const width = Math.max(0.5, baseWidth(scene, styles, e) * scale)
       c.beginPath()
       if (isRouted(scene, e)) {
-        const s0 = scene.edgePathStart![e]
-        c.moveTo(projPX[s0] - offX, projPY[s0] - offY)
-        for (let p = s0 + 1; p < scene.edgePathEnd![e]; p++) c.lineTo(projPX[p] - offX, projPY[p] - offY)
+        tracePath(c, scene, e, projPX, projPY, offX, offY, null, clip)
       } else {
-        c.moveTo(projX[scene.edgeFrom[e]] - offX, projY[scene.edgeFrom[e]] - offY)
-        c.lineTo(projX[scene.edgeTo[e]] - offX, projY[scene.edgeTo[e]] - offY)
+        const [ax, ay, bx, by] = straightEdge(e, offX, offY)
+        c.moveTo(ax, ay)
+        c.lineTo(bx, by)
       }
       c.strokeStyle = palette.accent
       c.globalAlpha = 0.25
@@ -719,11 +902,9 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     octx.clearRect(0, 0, view.width, view.height)
     const wantLabels = !!opts.nodeLabel && opts.labels !== false
     if (!wantLabels && hoverNode < 0 && hoverEdge < 0) return
-    projectAbs(view)
-    const [offX, offY] = offsetOf(view)
     const scale = scaleOf(view)
-    if (opts.hoverHighlight !== false) drawHover(octx, offX, offY, scale)
-    drawLabels(octx, view, offX, offY, scale)
+    if (opts.hoverHighlight !== false) drawHover(octx, view, scale)
+    drawLabels(octx, view, scale)
   }
 
   // ── Paint ──────────────────────────────────────────────────────────────────
@@ -785,7 +966,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     if (gl) {
       if (glGeometryStale) {
         projectUnits()
-        gl.setGeometry(scene, unitX, unitY, unitPX, unitPY)
+        gl.setGeometry(scene, { x: unitX, y: unitY, z: unitZ, px: unitPX, py: unitPY, pz: unitPZ }, stacking)
         glGeometryStale = false
         glStylesStale = true
         lodStyles = null
@@ -803,8 +984,13 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       }
       let levelZoom: number | null = null
       const lo = lodOptions()
-      if (lod && lodStyles && lo) {
-        const z = levelZoomOf(view)
+      const camera = cameraFor(view)
+      // Levels are binned on the ground. Heights that show (a pixel or more) can pull a
+      // cell's elements apart, so they need the full scene.
+      const spread = camera !== null && unitZSpan * Math.abs(zScaleOf()) * view.k >= 1
+      if (lod && lodStyles && lo && !spread) {
+        // A pitched view magnifies its foreground: one level finer.
+        const z = levelZoomOf(view) + (camera && view.camera!.pitch > 0 ? 1 : 0)
         if (gl.hasLevel(z)) levelZoom = z
         else if (!lodPending.has(z) && z <= (lo.maxZoom ?? 15) && lodFits(unitBounds, z)) {
           lodPending.add(z)
@@ -812,6 +998,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
         }
       }
       lastLevel = levelZoom
+      const [anchorX, anchorY] = anchorOf(view)
       gl.draw(
         {
           centerX: view.centerX,
@@ -822,34 +1009,51 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
           height: view.height,
           dpr,
           scale: scaleOf(view),
+          anchorX,
+          anchorY,
+          camera: camera && view.camera!,
+          zScale: zScaleOf(),
         },
         levelZoom,
         copiesOf(view),
       )
       lastDrawn = gl.lastDrawn
     } else if (ctx) {
-      projectAbs(view)
-      const [offX, offY] = offsetOf(view)
+      projectUnits()
+      const camera = cameraFor(view)
+      const copies = copiesOf(view)
       lastLevel = null
-      lastDrawn = drawCanvas2d({
-        ctx,
-        scene,
-        styles,
-        projX,
-        projY,
-        projPX,
-        projPY,
-        edgeBox,
-        pathKeep: pathKeepFor(levelZoomOf(view)),
-        offX,
-        offY,
-        width: view.width,
-        height: view.height,
-        dpr,
-        scale: scaleOf(view),
-        copies: copiesOf(view).map((dx) => absShift(view, dx)),
-        scratch: canvasScratch,
-      })
+      lastDrawn = 0
+      // Flat, a world copy is a shift of the same positions; through a camera each has its own.
+      for (const [pass, dx] of (camera ? copies : [0]).entries()) {
+        const v = copyView(view, dx)
+        projectAbs(v)
+        const [offX, offY] = offsetOf(v)
+        lastDrawn += drawCanvas2d({
+          ctx,
+          scene,
+          styles,
+          projX,
+          projY,
+          projPX,
+          projPY,
+          edgeBox,
+          // Simplification only knows the ground plan of a path.
+          pathKeep: camera && unitPZ ? null : pathKeepFor(levelZoomOf(view)),
+          offX,
+          offY,
+          width: view.width,
+          height: view.height,
+          dpr,
+          scale: scaleOf(view),
+          copies: camera ? undefined : copies.map((d) => absShift(view, d)),
+          nodeOrder: stacking.nodeOrder,
+          edgeOrder: stacking.edgeOrder,
+          clip,
+          keep: pass > 0,
+          scratch: canvasScratch,
+        })
+      }
     }
     frameMs = now() - t0
   }
@@ -892,8 +1096,8 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     return grid
   }
 
-  /** Absolute-pixel shift of the world copy the last pick looked at. */
-  let pickShift: [number, number] = [0, 0]
+  /** Unit x offset of the world copy the last pick looked at. */
+  let pickCopy = 0
   let maxOwnRadiusCache: { arr: Float32Array; value: number } | null = null
   const maxOwnRadius = (): number => {
     const arr = scene.nodeRadius!
@@ -907,79 +1111,104 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   /** Visible nodes whose (copy-shifted) container position passes `inside`. */
   const queryNodes = (inside: (x: number, y: number) => boolean): Uint32Array => {
     const view = adapter.getViewport()
-    projectAbs(view)
-    const [offX, offY] = offsetOf(view)
     const hits = new Set<number>()
+    projectUnits()
     for (const dx of copiesOf(view)) {
-      const [sx, sy] = absShift(view, dx)
+      const v = copyView(view, dx)
+      projectAbs(v)
+      const [offX, offY] = offsetOf(v)
       for (let i = 0; i < scene.nodeCount; i++) {
         if (scene.nodeStyle[i] === HIDDEN) continue
-        if (inside(projX[i] - offX + sx, projY[i] - offY + sy)) hits.add(i)
+        if (inside(projX[i] - offX, projY[i] - offY)) hits.add(i)
       }
     }
     return Uint32Array.from([...hits].sort((a, b) => a - b))
   }
 
-  const nodeAt = (cx: number, cy: number): number => {
+  /** Run `find` on each world copy under container pixel `(cx, cy)` until one has a hit;
+   *  `x`, `y` are the pixel in the coordinates of `projX` / `projY`. */
+  const pickOn = (cx: number, cy: number, find: (view: Viewport, x: number, y: number) => number): number => {
     const view = adapter.getViewport()
-    const scale = scaleOf(view)
-    const hitRadius = opts.hitRadius ?? 8
-    let maxR = hitRadius
-    for (const s of styles.nodes) if (s) maxR = Math.max(maxR, s.radius * scale + 3)
-    if (scene.nodeRadius) maxR = Math.max(maxR, maxOwnRadius() * scale + 3)
-    const [offX, offY] = offsetOf(view)
-    const [sx, sy] = copyShiftAt(view, cx + offX, cy + offY)
-    pickShift = [sx, sy]
-    const x = cx + offX - sx
-    const y = cy + offY - sy
-    let best = -1
-    let bestD2 = Infinity
-    gridFor(view, x, y, maxR).forNodesNear(x, y, maxR, (i) => {
-      if (scene.nodeStyle[i] === HIDDEN) return
-      const dx = projX[i] - x
-      const dy = projY[i] - y
-      const r = Math.max(hitRadius, baseRadius(scene, styles, i) * scale + 3)
-      const d2 = dx * dx + dy * dy
-      if (d2 <= r * r && d2 < bestD2) {
-        bestD2 = d2
-        best = i
-      }
-    })
-    return best
+    projectUnits()
+    for (const dx of copiesAt(view, cx, cy)) {
+      const v = copyView(view, dx)
+      const [offX, offY] = offsetOf(v)
+      pickCopy = dx
+      const hit = find(v, cx + offX, cy + offY)
+      if (hit >= 0) return hit
+    }
+    return -1
   }
 
-  const edgeAt = (cx: number, cy: number): number => {
-    const view = adapter.getViewport()
-    const hitRadius = opts.hitRadius ?? 8
-    const [offX, offY] = offsetOf(view)
-    const [sx, sy] = copyShiftAt(view, cx + offX, cy + offY)
-    pickShift = [sx, sy]
-    const x = cx + offX - sx
-    const y = cy + offY - sy
+  /**
+   * Keeps the best hit: the closest one. With elevations, what is drawn under the pointer
+   * beats what is merely near it, and of several under it the one on top wins.
+   */
+  const bestHit = (zs: Float64Array | null) => {
     let best = -1
-    let bestD2 = hitRadius * hitRadius
-    gridFor(view, x, y, hitRadius).forEdgesNear(x, y, hitRadius, (e) => {
-      if (scene.edgeStyle[e] === HIDDEN) return
-      if (isRouted(scene, e)) {
-        for (let p = scene.edgePathStart![e]; p < scene.edgePathEnd![e] - 1; p++) {
-          const d2 = segmentDistance2(x, y, projPX[p], projPY[p], projPX[p + 1], projPY[p + 1])
-          if (d2 < bestD2) {
-            bestD2 = d2
-            best = e
-          }
-        }
-        return
-      }
-      const a = scene.edgeFrom[e]
-      const b = scene.edgeTo[e]
-      const d2 = segmentDistance2(x, y, projX[a], projY[a], projX[b], projY[b])
-      if (d2 < bestD2) {
+    let bestD2 = Infinity
+    let bestOn = false
+    return {
+      add(i: number, d2: number, drawn: number) {
+        const on = zs !== null && d2 <= drawn * drawn
+        const wins =
+          on !== bestOn || best < 0
+            ? on || best < 0
+            : on
+              ? zs![i] > zs![best] || (zs![i] === zs![best] && i > best)
+              : d2 < bestD2
+        if (!wins) return
+        best = i
         bestD2 = d2
-        best = e
-      }
-    })
-    return best
+        bestOn = on
+      },
+      get index() {
+        return best
+      },
+    }
   }
+
+  const nodeAt = (cx: number, cy: number): number =>
+    pickOn(cx, cy, (view, x, y) => {
+      const scale = scaleOf(view)
+      const hitRadius = opts.hitRadius ?? 8
+      let maxR = hitRadius
+      for (const s of styles.nodes) if (s) maxR = Math.max(maxR, s.radius * scale + 3)
+      if (scene.nodeRadius) maxR = Math.max(maxR, maxOwnRadius() * scale + 3)
+      const hit = bestHit(stacking.nodeZ)
+      gridFor(view, x, y, maxR).forNodesNear(x, y, maxR, (i) => {
+        if (scene.nodeStyle[i] === HIDDEN) return
+        const dx = projX[i] - x
+        const dy = projY[i] - y
+        const drawn = baseRadius(scene, styles, i) * scale
+        const r = Math.max(hitRadius, drawn + 3)
+        const d2 = dx * dx + dy * dy
+        if (d2 <= r * r) hit.add(i, d2, drawn)
+      })
+      return hit.index
+    })
+
+  const edgeAt = (cx: number, cy: number): number =>
+    pickOn(cx, cy, (view, x, y) => {
+      const scale = scaleOf(view)
+      const hitRadius = opts.hitRadius ?? 8
+      const hit = bestHit(stacking.edgeZ)
+      gridFor(view, x, y, hitRadius).forEdgesNear(x, y, hitRadius, (e) => {
+        if (scene.edgeStyle[e] === HIDDEN) return
+        let d2 = Infinity
+        if (isRouted(scene, e)) {
+          for (let p = scene.edgePathStart![e]; p < scene.edgePathEnd![e] - 1; p++) {
+            const cut = clip && Number.isNaN(projPX[p] + projPX[p + 1]) ? clip(e, p) : null
+            const d = cut
+              ? segmentDistance2(x, y, ...cut)
+              : segmentDistance2(x, y, projPX[p], projPY[p], projPX[p + 1], projPY[p + 1])
+            if (d < d2) d2 = d
+          }
+        } else d2 = segmentDistance2(x, y, ...straightEdge(e, 0, 0))
+        if (d2 < hitRadius * hitRadius) hit.add(e, d2, (baseWidth(scene, styles, e) * scale) / 2)
+      })
+      return hit.index
+    })
 
   const showTooltip = (text: string | null, x: number, y: number) => {
     if (!text) {
@@ -1002,7 +1231,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     if (node === hoverNode && edge === hoverEdge) return
     hoverNode = node
     hoverEdge = edge
-    hoverShift = pickShift
+    hoverCopy = pickCopy
     opts.onHover?.(node >= 0 ? { kind: 'node', index: node } : edge >= 0 ? { kind: 'edge', index: edge } : null)
     if (opts.hoverHighlight === false) return
     const pickable = (node >= 0 && !!opts.onNodeClick) || (edge >= 0 && !!opts.onEdgeClick)

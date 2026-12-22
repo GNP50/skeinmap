@@ -9,9 +9,10 @@
  * @module
  */
 
+import { finite, pathElevations } from './elevation'
 import { type Scene, SceneBuilder } from './scene'
 
-/** A GeoJSON position: `[longitude, latitude]`, optionally followed by an altitude (ignored). */
+/** A GeoJSON position: `[longitude, latitude]`, optionally followed by an altitude in metres. */
 export type GeoJSONPosition = readonly number[]
 
 /**
@@ -84,13 +85,16 @@ export interface SceneFromGeoJSONResult {
  *   When no node matches, a node is created (its `nodeFeature` entry is -1) and indexed
  *   too, so lines meeting at the same position share one created node. A path end that
  *   was snapped is moved onto its node, so the drawn line meets the node exactly.
+ * - A third coordinate is the elevation ({@link Scene.nodeZ}, {@link Scene.pathZ}); a
+ *   position without one is at 0. Line ends are matched on longitude / latitude; among
+ *   points stacked at the same position, a line attaches to the one closest in altitude.
  * - Every other geometry is skipped and counted in `skipped`. Positions with
  *   non-finite coordinates are dropped; a line left with fewer than two positions is
  *   dropped.
  *
  * Matching uses a hash grid (or a hash map for exact matching), so it stays linear in
- * the number of features. When several points share a position, lines attach to the
- * first one.
+ * the number of features. When several points share a position and an
+ * altitude, lines attach to the first one.
  *
  * ```ts
  * const { scene, nodeFeature, edgeFeature } = sceneFromGeoJSON(collection, {
@@ -114,13 +118,15 @@ export function sceneFromGeoJSON<F extends GeoJSONFeatureLike>(
   const produced = new Uint8Array(features.length)
   const nodeX: number[] = []
   const nodeY: number[] = []
+  const nodeZ: number[] = []
 
-  const addNode = (x: number, y: number, style: number, feature: number): number => {
-    const node = builder.node(x, y, style)
+  const addNode = (x: number, y: number, z: number | undefined, style: number, feature: number): number => {
+    const node = builder.node(x, y, style, z)
     nodeX.push(x)
     nodeY.push(y)
+    nodeZ.push(z ?? 0)
     nodeFeature.push(feature)
-    index.insert(x, y, node)
+    index.insert(x, y, node, nodeZ)
     return node
   }
 
@@ -137,15 +143,16 @@ export function sceneFromGeoJSON<F extends GeoJSONFeatureLike>(
     for (const p of positions) {
       if (!isPosition(p)) continue
       style ??= options.nodeStyle ? options.nodeStyle(feature, i) : 0
-      addNode(p[0], p[1], style, i)
+      addNode(p[0], p[1], altitude(p), style, i)
       produced[i] = 1
     }
   }
 
   // Pass 2: lines.
-  const endpoint = (x: number, y: number): number => {
-    const found = index.find(x, y, nodeX, nodeY)
-    return found >= 0 ? found : addNode(x, y, endpointStyle, -1)
+  const endpoint = (p: GeoJSONPosition): number => {
+    const z = altitude(p)
+    const found = index.find(p[0], p[1], z, nodeX, nodeY, nodeZ)
+    return found >= 0 ? found : addNode(p[0], p[1], z, endpointStyle, -1)
   }
   for (let i = 0; i < features.length; i++) {
     const feature = features[i]
@@ -158,19 +165,21 @@ export function sceneFromGeoJSON<F extends GeoJSONFeatureLike>(
     let style: number | undefined
     for (const line of lines) {
       if (!Array.isArray(line)) continue
-      const flat: number[] = []
-      for (const p of line) if (isPosition(p)) flat.push(p[0], p[1])
-      const last = flat.length - 2
-      if (last < 2) continue
+      const points = line.filter(isPosition)
+      const last = points.length - 1
+      if (last < 1) continue
       style ??= options.edgeStyle ? options.edgeStyle(feature, i) : 0
-      const from = endpoint(flat[0], flat[1])
-      const to = endpoint(flat[last], flat[last + 1])
-      if (flat.length > 4) {
-        flat[0] = nodeX[from]
-        flat[1] = nodeY[from]
-        flat[last] = nodeX[to]
-        flat[last + 1] = nodeY[to]
-        builder.edge(from, to, style, flat)
+      const from = endpoint(points[0])
+      const to = endpoint(points[last])
+      if (last > 1) {
+        const path = points.map((p): [number, number, number?] => [p[0], p[1], altitude(p)])
+        const has = path.some((p) => p[2] !== undefined)
+        for (const [k, node] of [
+          [0, from],
+          [last, to],
+        ])
+          path[k] = [nodeX[node], nodeY[node], has ? nodeZ[node] : undefined]
+        builder.edge(from, to, style, path)
       } else builder.edge(from, to, style)
       edgeFeature.push(i)
       produced[i] = 1
@@ -195,6 +204,11 @@ function isPosition(p: unknown): p is GeoJSONPosition {
   return Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1])
 }
 
+/** The altitude of a position, if it has one. */
+function altitude(p: GeoJSONPosition): number | undefined {
+  return Number.isFinite(p[2]) ? p[2] : undefined
+}
+
 /** Node lookup by position: a hash map for exact matching, a uniform hash grid for snapping. */
 class NodeIndex {
   private readonly cells = new Map<string, number[]>()
@@ -204,17 +218,32 @@ class NodeIndex {
     return this.snap > 0 ? `${Math.floor(x / this.snap)},${Math.floor(y / this.snap)}` : `${x},${y}`
   }
 
-  insert(x: number, y: number, node: number): void {
+  insert(x: number, y: number, node: number, zs: readonly number[]): void {
     const k = this.key(x, y)
     const cell = this.cells.get(k)
     if (!cell) this.cells.set(k, [node])
-    else if (this.snap > 0) cell.push(node)
-    // Exact matching keeps only the first node at a position: lines attach to it.
+    // Exact matching keeps only the first node at a position and altitude: lines attach to it.
+    else if (this.snap > 0 || !cell.some((n) => zs[n] === zs[node])) cell.push(node)
   }
 
-  /** The nearest node within `snap` of (x, y) (the first one on ties), or -1. */
-  find(x: number, y: number, xs: readonly number[], ys: readonly number[]): number {
-    if (this.snap === 0) return this.cells.get(this.key(x, y))?.[0] ?? -1
+  /**
+   * The nearest node within `snap` of (x, y), or -1. Ties go to the one closest to
+   * altitude `z` when there is one, then to the first.
+   */
+  find(
+    x: number,
+    y: number,
+    z: number | undefined,
+    xs: readonly number[],
+    ys: readonly number[],
+    zs: readonly number[],
+  ): number {
+    const rise = (node: number) => (z === undefined ? 0 : Math.abs(zs[node] - z))
+    if (this.snap === 0) {
+      let best = -1
+      for (const node of this.cells.get(this.key(x, y)) ?? []) if (best < 0 || rise(node) < rise(best)) best = node
+      return best
+    }
     const cx = Math.floor(x / this.snap)
     const cy = Math.floor(y / this.snap)
     let best = -1
@@ -227,7 +256,8 @@ class NodeIndex {
           const dx = xs[node] - x
           const dy = ys[node] - y
           const d = dx * dx + dy * dy
-          if (d < bestD || (d === bestD && (best < 0 || node < best))) {
+          const dz = best < 0 ? 0 : rise(node) - rise(best)
+          if (d < bestD || (d === bestD && (best < 0 || dz < 0 || (dz === 0 && node < best)))) {
             best = node
             bestD = d
           }
@@ -259,6 +289,8 @@ export interface SceneFromGraphOptions<NodeAttributes extends object = object, E
   x?: string
   /** Node attribute holding y (latitude on a map). Default: `'y'`. */
   y?: string
+  /** Node attribute holding the elevation, when it is a finite number. Default: `'z'`. */
+  z?: string
   /** Style index (0–31) of a node. Default: 0. */
   nodeStyle?: (key: string, attributes: NodeAttributes) => number
   /** Style index (0–31) of an edge. Default: 0. */
@@ -299,6 +331,7 @@ export function sceneFromGraph<NodeAttributes extends object = object, EdgeAttri
 ): SceneFromGraphResult {
   const xName = options.x ?? 'x'
   const yName = options.y ?? 'y'
+  const zName = options.z ?? 'z'
   const builder = new SceneBuilder({ nodes: graph.order, edges: graph.size })
   const nodeKeys: string[] = []
   const edgeKeys: string[] = []
@@ -308,7 +341,9 @@ export function sceneFromGraph<NodeAttributes extends object = object, EdgeAttri
     const x = record?.[xName]
     const y = record?.[yName]
     if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return
-    nodeIndex.set(key, builder.node(x, y, options.nodeStyle ? options.nodeStyle(key, attributes) : 0))
+    const z = record?.[zName]
+    const elevation = typeof z === 'number' && Number.isFinite(z) ? z : undefined
+    nodeIndex.set(key, builder.node(x, y, options.nodeStyle ? options.nodeStyle(key, attributes) : 0, elevation))
     nodeKeys.push(key)
   })
   graph.forEachEdge((key, attributes, source, target) => {
@@ -324,14 +359,14 @@ export function sceneFromGraph<NodeAttributes extends object = object, EdgeAttri
 /** A node exported by {@link sceneToGeoJSON}. */
 export interface SceneNodeFeature {
   type: 'Feature'
-  geometry: { type: 'Point'; coordinates: [number, number] }
+  geometry: { type: 'Point'; coordinates: [number, number, number?] }
   properties: { index: number; style: number }
 }
 
 /** An edge exported by {@link sceneToGeoJSON}. */
 export interface SceneEdgeFeature {
   type: 'Feature'
-  geometry: { type: 'LineString'; coordinates: [number, number][] }
+  geometry: { type: 'LineString'; coordinates: [number, number, number?][] }
   properties: { index: number; from: number; to: number; style: number }
 }
 
@@ -347,8 +382,12 @@ export interface SceneFeatureCollection {
  * `{ index, from, to, style }`, `from` / `to` being node indices), drawn along the edge's
  * path when it has one and straight between its two nodes otherwise.
  *
+ * Positions carry a third coordinate, the elevation, when the scene has any (`nodeZ`,
+ * `pathZ`); `edgeZ` is not exported.
+ *
  * {@link sceneFromGeoJSON} reads the result back into the same nodes and edges, as long
- * as every edge path starts and ends on its nodes and no two nodes share a position:
+ * as every edge path starts and ends on its nodes and no two nodes share a position
+ * and elevation:
  *
  * ```ts
  * const back = sceneFromGeoJSON(sceneToGeoJSON(scene), {
@@ -359,10 +398,14 @@ export interface SceneFeatureCollection {
  */
 export function sceneToGeoJSON(scene: Scene): SceneFeatureCollection {
   const features: (SceneNodeFeature | SceneEdgeFeature)[] = []
+  const { nodeZ } = scene
+  const pathZ = pathElevations(scene)
+  const at = (i: number): [number, number, number?] =>
+    nodeZ ? [scene.nodeX[i], scene.nodeY[i], finite(nodeZ[i])] : [scene.nodeX[i], scene.nodeY[i]]
   for (let i = 0; i < scene.nodeCount; i++) {
     features.push({
       type: 'Feature',
-      geometry: { type: 'Point', coordinates: [scene.nodeX[i], scene.nodeY[i]] },
+      geometry: { type: 'Point', coordinates: at(i) },
       properties: { index: i, style: scene.nodeStyle[i] },
     })
   }
@@ -370,15 +413,14 @@ export function sceneToGeoJSON(scene: Scene): SceneFeatureCollection {
   for (let e = 0; e < scene.edgeCount; e++) {
     const from = scene.edgeFrom[e]
     const to = scene.edgeTo[e]
-    let coordinates: [number, number][]
+    let coordinates: [number, number, number?][]
     if (starts && ends && pathX && pathY && ends[e] - starts[e] >= 2) {
       coordinates = []
-      for (let k = starts[e]; k < ends[e]; k++) coordinates.push([pathX[k], pathY[k]])
+      for (let k = starts[e]; k < ends[e]; k++) {
+        coordinates.push(pathZ ? [pathX[k], pathY[k], pathZ[k]] : [pathX[k], pathY[k]])
+      }
     } else {
-      coordinates = [
-        [scene.nodeX[from], scene.nodeY[from]],
-        [scene.nodeX[to], scene.nodeY[to]],
-      ]
+      coordinates = [at(from), at(to)]
     }
     features.push({
       type: 'Feature',
