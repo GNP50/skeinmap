@@ -64,15 +64,6 @@ pub struct GeometryInput {
 /// The style byte of a hidden (filtered out) node or edge.
 pub const HIDDEN_STYLE: u8 = 255;
 
-/// `Math.pow(2, zoom)`: exact for integer zooms, as V8 is.
-pub(crate) fn pow2(zoom: f64) -> f64 {
-    if zoom == zoom.trunc() && zoom.abs() <= 1000.0 {
-        2f64.powi(zoom as i32)
-    } else {
-        2f64.powf(zoom)
-    }
-}
-
 impl Geometry {
     pub fn new(input: GeometryInput) -> Self {
         phase!("lod::Geometry::new");
@@ -110,10 +101,9 @@ impl Geometry {
         }
     }
 
-    /// The level for `zoom`, where one unit is `2^zoom` pixels; cells are `cell_px` wide.
-    pub fn level(&self, zoom: f64, cell_px: f64) -> Level {
+    /// The level with cells `cell` units wide (`cellPx / 2^zoom`).
+    pub fn level(&self, cell: f64) -> Level {
         phase!("lod::level");
-        let cell = cell_px / pow2(zoom);
         let (bx0, by0) = (self.bx0, self.by0);
         let cols = ((self.bx1 - bx0) / cell).ceil() + 1.0;
         let cell_of = |x: f64, y: f64| ((x - bx0) / cell).floor() + ((y - by0) / cell).floor() * cols;
@@ -264,23 +254,23 @@ mod tests {
     #[test]
     fn empty_geometry() {
         let g = geometry(&[], &[], &[], &[]);
-        assert_eq!(g.level(5.0, 2.0), Level::default());
+        assert_eq!(g.level(0.0625), Level::default());
     }
 
     #[test]
     fn one_node_per_cell_and_style() {
         // Zoom 0, cell 2: nodes 0, 1 share a cell; 2 has another style; 3 is elsewhere.
         let g = geometry(&[0.5, 1.5, 1.0, 10.0], &[0.5, 1.9, 1.0, 10.0], &[1, 1, 2, 1], &[]);
-        assert_eq!(g.level(0.0, 2.0).nodes, vec![0, 2, 3]);
+        assert_eq!(g.level(2.0).nodes, vec![0, 2, 3]);
         // At zoom 2 the cell is 0.5 units: every node has its own cell.
-        assert_eq!(g.level(2.0, 2.0).nodes, vec![0, 1, 2, 3]);
+        assert_eq!(g.level(0.5).nodes, vec![0, 1, 2, 3]);
     }
 
     #[test]
     fn styles_above_fifteen_do_not_alias() {
         let g = geometry(&[1.0, 1.0, 1.0, 1.0], &[1.0; 4], &[4, 20, 36, 20], &[]);
         // 36 & 31 == 4: same bit as style 4; 20 is distinct from 4.
-        assert_eq!(g.level(0.0, 2.0).nodes, vec![0, 1]);
+        assert_eq!(g.level(2.0).nodes, vec![0, 1]);
     }
 
     #[test]
@@ -297,7 +287,7 @@ mod tests {
             (0, 2, 32), // style 32 == style 0: dropped
         ];
         let g = geometry(&xs, &ys, &[0; 5], &edges);
-        assert_eq!(straight(&g.level(0.0, 2.0)), vec![1, 4, 5]);
+        assert_eq!(straight(&g.level(2.0)), vec![1, 4, 5]);
     }
 
     #[test]
@@ -314,7 +304,7 @@ mod tests {
             (98, 99, 0),
         ];
         let g = geometry(&xs, &ys, &[0; 4], &edges);
-        let level = g.level(3.0, 2.0);
+        let level = g.level(0.25);
         assert_eq!(level.nodes, vec![0, 1, 2]);
         // NaN ends: always drawn. A missing end against a real one: drawn. Two missing: dropped.
         assert_eq!(straight(&level), vec![0, 1, 3, 4, 5]);
@@ -324,15 +314,15 @@ mod tests {
     fn bounds_set_the_cell_origin() {
         let mut g = geometry(&[0.9, 2.5, 2.9, 3.1], &[1.0; 4], &[0; 4], &[]);
         // Origin 0: cells [0, 2), [2, 4): 0.9 alone, then 2.5, 2.9, 3.1 together.
-        assert_eq!(g.level(0.0, 2.0).nodes, vec![0, 1]);
+        assert_eq!(g.level(2.0).nodes, vec![0, 1]);
         // Origin 1: cells [-1, 1), [1, 3), [3, 5): 2.5 and 2.9 share one, 3.1 is alone.
         g.bx0 = 1.0;
         g.by0 = 1.0;
         g.bx1 = 11.0;
-        assert_eq!(g.level(0.0, 2.0).nodes, vec![0, 1, 3]);
+        assert_eq!(g.level(2.0).nodes, vec![0, 1, 3]);
         // Origin 0.5: cells [0.5, 2.5), [2.5, 4.5).
         g.bx0 = 0.5;
-        assert_eq!(g.level(0.0, 2.0).nodes, vec![0, 1]);
+        assert_eq!(g.level(2.0).nodes, vec![0, 1]);
     }
 
     #[test]
@@ -349,7 +339,7 @@ mod tests {
         g.unit_py = vec![0.0; 8];
         g.path_start = vec![0, 5, 7];
         g.path_end = vec![5, 7, 8];
-        let level = g.level(0.0, 2.0);
+        let level = g.level(2.0);
         assert_eq!(level.seg_edge, vec![0, 0, 2]);
         assert_eq!(level.seg_p0, vec![0, 2, -1]);
         assert_eq!(level.seg_p1, vec![2, 4, -1]);
@@ -362,7 +352,7 @@ mod tests {
         g.unit_py = vec![0.0; 4];
         g.path_start = vec![0];
         g.path_end = vec![4];
-        let level = g.level(0.0, 2.0);
+        let level = g.level(2.0);
         assert_eq!((level.seg_p0, level.seg_p1), (vec![0], vec![1]));
     }
 
@@ -373,7 +363,7 @@ mod tests {
         g.unit_py = vec![0.0];
         g.path_start = vec![0];
         g.path_end = vec![3];
-        let level = g.level(0.0, 2.0);
+        let level = g.level(2.0);
         assert_eq!((level.seg_p0, level.seg_p1), (vec![0, 1], vec![1, 2]));
     }
 
@@ -381,10 +371,10 @@ mod tests {
     fn hidden_nodes_are_never_kept() {
         // Node 0 is hidden: node 1 (same cell, same bit as 255 & 31) represents the cell.
         let g = geometry(&[1.0, 1.0, 1.0, f64::NAN], &[1.0; 4], &[255, 31, 31, 255], &[]);
-        assert_eq!(g.level(0.0, 2.0).nodes, vec![1]);
+        assert_eq!(g.level(2.0).nodes, vec![1]);
         // A hidden node still places its edges: the edge 0-2 joins two distinct cells.
         let g = geometry(&[1.0, 1.0, 9.0], &[1.0; 3], &[255, 0, 0], &[(0, 2, 0), (1, 2, 0)]);
-        let level = g.level(0.0, 2.0);
+        let level = g.level(2.0);
         assert_eq!(level.nodes, vec![1, 2]);
         assert_eq!(straight(&level), vec![0]);
     }
@@ -402,18 +392,9 @@ mod tests {
         g.unit_py = vec![0.0; 3];
         g.path_start = vec![0, 0, 0, 0, 0];
         g.path_end = vec![0, 0, 0, 0, 3];
-        let level = g.level(0.0, 2.0);
+        let level = g.level(2.0);
         assert_eq!(level.seg_edge, vec![1]);
         assert_eq!((level.seg_p0, level.seg_p1), (vec![-1], vec![-1]));
-    }
-
-    #[test]
-    fn integer_zoom_powers_are_exact() {
-        assert_eq!(pow2(0.0), 1.0);
-        assert_eq!(pow2(15.0), 32768.0);
-        assert_eq!(pow2(-3.0), 0.125);
-        assert!(pow2(f64::NAN).is_nan());
-        assert_eq!(pow2(f64::INFINITY), f64::INFINITY);
     }
 
     #[test]
@@ -431,7 +412,7 @@ mod tests {
             unit_py: vec![],
             bounds: WORLD,
         });
-        let level = g.level(0.0, 2.0);
+        let level = g.level(2.0);
         assert_eq!(level.nodes, vec![0, 1, 2]);
         assert_eq!(level.seg_edge, vec![0, 1]);
     }

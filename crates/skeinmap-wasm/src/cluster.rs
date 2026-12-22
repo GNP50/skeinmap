@@ -5,7 +5,7 @@
 //! appearance of their cell in node index order and the centroid sums are accumulated in
 //! that order too, so the output is identical to the TypeScript kernel's, bit for bit.
 
-use crate::lod::{pow2, HIDDEN_STYLE};
+use crate::lod::HIDDEN_STYLE;
 use crate::table::{key_bits, KeyTable};
 
 /// `cluster_of` of a hidden node.
@@ -52,10 +52,9 @@ impl Clusterer {
         }
     }
 
-    /// The clusters at `zoom` (one unit is `2^zoom` pixels) with cells `cell_px` wide.
-    pub fn level(&self, zoom: f64, cell_px: f64) -> Level {
+    /// The clusters with cells `cell` units wide (`cellPx / 2^zoom`).
+    pub fn level(&self, cell: f64) -> Level {
         phase!("cluster::level");
-        let cell = cell_px / pow2(zoom);
         let [bx0, by0, bx1, by1] = self.bounds;
         let cols = ((bx1 - bx0) / cell).ceil() + 1.0;
         let n = self.unit_x.len();
@@ -130,20 +129,20 @@ mod tests {
     #[test]
     fn empty() {
         let c = clusterer(&[], &[], &[]);
-        assert_eq!(c.level(6.0, 60.0), Level::default());
+        assert_eq!(c.level(0.9375), Level::default());
     }
 
     #[test]
     fn one_cluster_per_cell_in_order_of_first_appearance() {
         // Zoom 0, cell 4 units: nodes 0, 2 share cell (0, 0); 1 and 3 share (2, 0).
         let c = clusterer(&[1.0, 9.0, 3.0, 10.0, 1.0], &[1.0, 1.0, 2.0, 3.0, 50.0], &[0; 5]);
-        let level = c.level(0.0, 4.0);
+        let level = c.level(4.0);
         assert_eq!(level.cluster_of, vec![0, 1, 0, 1, 2]);
         assert_eq!(level.count, vec![2, 2, 1]);
         assert_eq!(level.x, vec![2.0, 9.5, 1.0]);
         assert_eq!(level.y, vec![1.5, 2.0, 50.0]);
         // Zoom 2: cells of 1 unit: every node alone.
-        let level = c.level(2.0, 4.0);
+        let level = c.level(1.0);
         assert_eq!(level.cluster_of, vec![0, 1, 2, 3, 4]);
         assert_eq!(level.count, vec![1; 5]);
     }
@@ -151,13 +150,13 @@ mod tests {
     #[test]
     fn styles_do_not_split_clusters() {
         let c = clusterer(&[1.0, 1.5, 2.0], &[1.0; 3], &[0, 7, 254]);
-        assert_eq!(c.level(0.0, 60.0).count, vec![3]);
+        assert_eq!(c.level(60.0).count, vec![3]);
     }
 
     #[test]
     fn hidden_nodes_belong_to_no_cluster() {
         let c = clusterer(&[1.0, 1.0, f64::NAN, 2.0], &[1.0; 4], &[255, 0, 255, 3]);
-        let level = c.level(0.0, 60.0);
+        let level = c.level(60.0);
         assert_eq!(level.cluster_of, vec![NO_CLUSTER, 0, NO_CLUSTER, 0]);
         assert_eq!(level.count, vec![2]);
         assert_eq!(level.x, vec![1.5]);
@@ -170,7 +169,7 @@ mod tests {
             &[1.0, 1.0, 1.0, f64::NAN],
             &[0; 4],
         );
-        let level = c.level(0.0, 60.0);
+        let level = c.level(60.0);
         assert_eq!(level.cluster_of, vec![0, 1, 2, 3]);
         assert_eq!(level.count, vec![1; 4]);
         assert!(level.x[0].is_nan() && level.x[1] == 1.0 && level.y[3].is_nan());
@@ -180,7 +179,7 @@ mod tests {
     fn centroid_sums_in_index_order() {
         let xs = [0.1, 0.2, 0.3, 1e-17];
         let c = clusterer(&xs, &[0.0; 4], &[0; 4]);
-        let level = c.level(0.0, 60.0);
+        let level = c.level(60.0);
         let want = (((0.0 + 0.1) + 0.2) + 0.3 + 1e-17) / 4.0;
         assert_eq!(level.x, vec![want]);
     }
@@ -189,15 +188,15 @@ mod tests {
     fn bounds_set_the_cell_origin() {
         let xs = [0.9, 2.5, 2.9, 3.1];
         let mut c = clusterer(&xs, &[1.0; 4], &[0; 4]);
-        assert_eq!(c.level(0.0, 2.0).cluster_of, vec![0, 1, 1, 1]);
+        assert_eq!(c.level(2.0).cluster_of, vec![0, 1, 1, 1]);
         c.bounds = [1.0, 1.0, 11.0, 11.0];
-        assert_eq!(c.level(0.0, 2.0).cluster_of, vec![0, 1, 1, 2]);
+        assert_eq!(c.level(2.0).cluster_of, vec![0, 1, 1, 2]);
     }
 
     #[test]
     fn short_arrays_read_as_nan_and_style_zero() {
         let c = Clusterer::new(vec![1.0, 1.0, 1.0], vec![1.0, 1.0], vec![255], 4, WORLD);
-        let level = c.level(0.0, 60.0);
+        let level = c.level(60.0);
         assert_eq!(level.cluster_of, vec![NO_CLUSTER, 0, 1, 2]);
         assert_eq!(level.count, vec![1, 1, 1]);
     }
@@ -208,10 +207,10 @@ mod tests {
         let xs: Vec<f64> = (0..n).map(|i| (i % 100) as f64 * 2.0 + 0.5).collect();
         let ys: Vec<f64> = (0..n).map(|i| (i / 100) as f64 * 2.0 + 0.5).collect();
         let c = clusterer(&xs, &ys, &vec![0; n]);
-        let level = c.level(0.0, 2.0);
+        let level = c.level(2.0);
         assert_eq!(level.count.len(), n);
         assert!(level.cluster_of.iter().enumerate().all(|(i, &k)| k as usize == i));
-        let level = c.level(0.0, 4.0);
+        let level = c.level(4.0);
         assert_eq!(level.count.len(), n / 4);
         assert!(level.count.iter().all(|&k| k == 4));
     }

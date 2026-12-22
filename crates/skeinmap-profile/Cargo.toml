@@ -11,7 +11,7 @@ publish = false
 [workspace]
 
 [dependencies]
-spanscope = { git = "https://github.com/GNP50/spanscope", rev = "3b8507fa", features = ["enabled"] }
+spanscope = { git = "https://github.com/GNP50/spanscope", rev = "7b08f849", features = ["enabled"] }
 
 [profile.release]
 opt-level = 3

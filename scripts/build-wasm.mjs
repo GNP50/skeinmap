@@ -136,6 +136,9 @@ run(
   wasmOpt,
   [
     '-O3',
+    '--converge',
+    '--strip-producers',
+    '--strip-target-features',
     '--enable-bulk-memory',
     '--enable-nontrapping-float-to-int',
     '--enable-sign-ext',

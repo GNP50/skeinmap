@@ -127,17 +127,22 @@ const SEEN: u32 = u32::MAX;
 
 /// Keys a [`FirstSeen`] answers from its table before deferring to partitions.
 const DIRECT_KEYS: usize = 1 << 13;
-/// Target entries per partition: their table then fits in the first cache levels.
-const PARTITION_ENTRIES: usize = 2048;
+/// Entries per partition above which it pays to split further: up to [`CHEAP_BITS`] the
+/// table of a partition should fit in the first cache levels, past that in the second.
+const PARTITION_ENTRIES: usize = 1 << 11;
+const PARTITION_ENTRIES_MAX: usize = 1 << 14;
+/// 2^6 partitions: appending to more of them than a first-level TLB has entries (64 on
+/// common processors) costs more than the smaller tables save.
+const CHEAP_BITS: u32 = 6;
 
 /// Which elements are the first, in index order, to carry each `(a, b, bit)` key: the
 /// rule `payload & bit == 0 ⇒ keep, payload |= bit` of the kernels, answered the same.
 ///
 /// While few distinct keys have been seen it answers at once from a [`KeyTable`]. Past
 /// [`DIRECT_KEYS`] a table lookup is a cache miss more often than not, so it defers:
-/// every later occurrence goes, by hash, into one of the partitions of about
-/// [`PARTITION_ENTRIES`] entries (in index order within each), and every partition is
-/// then resolved with a small table that stays in cache. Which slot or partition a key
+/// every later occurrence goes, by hash, into one of the partitions (in
+/// index order within each), and every partition is then resolved with a small table that
+/// stays in cache. Which slot or partition a key
 /// lands in never changes an answer.
 pub struct FirstSeen {
     table: KeyTable,
@@ -170,7 +175,7 @@ impl FirstSeen {
     /// Whether element `idx` (indices increasing from call to call) is the first with
     /// key `(a, b)` (as [`key_bits`], not NaN) and `bit`: `Some` when known now, `None`
     /// when [`FirstSeen::resolve`] decides.
-    #[inline]
+    #[inline(always)]
     pub fn check(&mut self, a: u64, b: u64, bit: u32, idx: u32) -> Option<bool> {
         if !self.parts.is_empty() {
             let p = self.part(a, b);
@@ -190,7 +195,15 @@ impl FirstSeen {
     #[cold]
     fn switch(&mut self, idx: usize) {
         let total = self.table.len + self.expected.saturating_sub(idx + 1);
-        while (total >> self.part_bits) > PARTITION_ENTRIES && self.part_bits < 16 {
+        let split = |bits: u32| {
+            let most = if bits < CHEAP_BITS {
+                PARTITION_ENTRIES
+            } else {
+                PARTITION_ENTRIES_MAX
+            };
+            bits < 16 && (total >> bits) > most
+        };
+        while split(self.part_bits) {
             self.part_bits += 1;
         }
         let count = 1usize << self.part_bits;
@@ -224,9 +237,9 @@ impl FirstSeen {
             cap *= 2;
         }
         let (mask, cap_bits) = (cap - 1, cap.trailing_zeros());
-        // Slot `i` belongs to partition `stamp[i] - 1`: no clearing between partitions.
-        let mut stamp = vec![0u32; cap];
-        let mut slots = vec![EMPTY_SLOT; cap];
+        // Slots are entries too, with the partition (from 1) in place of the element: a slot
+        // of an earlier partition counts as empty, so nothing is cleared in between.
+        let mut slots = vec![Entry::default(); cap];
         for (p, entries) in self.parts.iter().enumerate() {
             let generation = p as u32 + 1;
             for e in entries {
@@ -235,12 +248,10 @@ impl FirstSeen {
                 let mut i = (h >> (64 - cap_bits)) as usize;
                 loop {
                     let slot = &mut slots[i];
-                    if stamp[i] != generation {
-                        stamp[i] = generation;
-                        *slot = Slot {
-                            a: e.a,
-                            b: e.b,
-                            val: e.bits,
+                    if slot.idx != generation {
+                        *slot = Entry {
+                            idx: generation,
+                            ..*e
                         };
                         if e.idx != SEEN {
                             kept(e.idx);
@@ -248,10 +259,10 @@ impl FirstSeen {
                         break;
                     }
                     if slot.a == e.a && slot.b == e.b {
-                        if slot.val & e.bits == 0 && e.idx != SEEN {
+                        if slot.bits & e.bits == 0 && e.idx != SEEN {
                             kept(e.idx);
                         }
-                        slot.val |= e.bits;
+                        slot.bits |= e.bits;
                         break;
                     }
                     i = (i + 1) & mask;

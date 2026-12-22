@@ -77,29 +77,41 @@ impl LodGeometry {
         }
     }
 
-    /// The level for `zoom` (one unit is `2^zoom` pixels) with cells `cell_px` wide.
-    pub fn level(&self, zoom: f64, cell_px: f64) -> LodResult {
-        LodResult(self.inner.level(zoom, cell_px))
+    /// The level with cells `cell` units wide: `[nodes, seg_edge, seg_p0, seg_p1]`, the last
+    /// two as the bits of `i32`s.
+    pub fn level(&self, cell: f64) -> Arrays {
+        let l = self.inner.level(cell);
+        let bits = |v: Vec<i32>| v.into_iter().map(|p| p as u32).collect();
+        Arrays::new([l.nodes, l.seg_edge, bits(l.seg_p0), bits(l.seg_p1)], [])
     }
 }
 
-/// One level of detail; each `take_*` moves its array out (a second call returns it empty).
+/// The arrays a kernel returns. One type for every kernel: each exported function that
+/// returns an array costs a few hundred bytes of binary.
 #[wasm_bindgen]
-pub struct LodResult(lod::Level);
+pub struct Arrays {
+    u32s: Vec<Vec<u32>>,
+    f64s: Vec<Vec<f64>>,
+}
+
+impl Arrays {
+    fn new<const U: usize, const F: usize>(u32s: [Vec<u32>; U], f64s: [Vec<f64>; F]) -> Arrays {
+        Arrays {
+            u32s: u32s.into(),
+            f64s: f64s.into(),
+        }
+    }
+}
 
 #[wasm_bindgen]
-impl LodResult {
-    pub fn take_nodes(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.0.nodes)
+impl Arrays {
+    /// Moves integer array `i` out (a second call, or an unknown `i`, returns it empty).
+    pub fn take_u32(&mut self, i: usize) -> Vec<u32> {
+        self.u32s.get_mut(i).map(std::mem::take).unwrap_or_default()
     }
-    pub fn take_seg_edge(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.0.seg_edge)
-    }
-    pub fn take_seg_p0(&mut self) -> Vec<i32> {
-        std::mem::take(&mut self.0.seg_p0)
-    }
-    pub fn take_seg_p1(&mut self) -> Vec<i32> {
-        std::mem::take(&mut self.0.seg_p1)
+    /// Moves float array `i` out (a second call, or an unknown `i`, returns it empty).
+    pub fn take_f64(&mut self, i: usize) -> Vec<f64> {
+        self.f64s.get_mut(i).map(std::mem::take).unwrap_or_default()
     }
 }
 
@@ -124,6 +136,7 @@ impl GridBuilder {
 
     /// The grid over the window `(x0, y0)–(x1, y1)` with cells `cell` wide. `edge_box`
     /// holds `[x0, y0, x1, y1]` per edge (NaN in slot 0 for a straight edge), or nothing.
+    /// Returns `[[cols, rows], node_start, node_items, edge_start, edge_items, long_edges]`.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         &self,
@@ -135,8 +148,8 @@ impl GridBuilder {
         x1: f64,
         y1: f64,
         cell: f64,
-    ) -> GridResult {
-        GridResult(grid::build_grid(
+    ) -> Arrays {
+        let g = grid::build_grid(
             self.node_count,
             &self.edge_from,
             &self.edge_to,
@@ -145,38 +158,18 @@ impl GridBuilder {
             edge_box,
             grid::Window { x0, y0, x1, y1 },
             cell,
-        ))
-    }
-}
-
-/// A hit-test grid; each `take_*` moves its array out (a second call returns it empty).
-#[wasm_bindgen]
-pub struct GridResult(grid::Grid);
-
-#[wasm_bindgen]
-impl GridResult {
-    #[wasm_bindgen(getter)]
-    pub fn cols(&self) -> u32 {
-        self.0.cols
-    }
-    #[wasm_bindgen(getter)]
-    pub fn rows(&self) -> u32 {
-        self.0.rows
-    }
-    pub fn take_node_start(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.0.node_start)
-    }
-    pub fn take_node_items(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.0.node_items)
-    }
-    pub fn take_edge_start(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.0.edge_start)
-    }
-    pub fn take_edge_items(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.0.edge_items)
-    }
-    pub fn take_long_edges(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.0.long_edges)
+        );
+        Arrays::new(
+            [
+                vec![g.cols, g.rows],
+                g.node_start,
+                g.node_items,
+                g.edge_start,
+                g.edge_items,
+                g.long_edges,
+            ],
+            [],
+        )
     }
 }
 
@@ -244,28 +237,9 @@ impl Clusterer {
         ))
     }
 
-    /// The clusters at `zoom` (one unit is `2^zoom` pixels) with cells `cell_px` wide.
-    pub fn level(&self, zoom: f64, cell_px: f64) -> ClusterResult {
-        ClusterResult(self.0.level(zoom, cell_px))
-    }
-}
-
-/// One clustering; each `take_*` moves its array out (a second call returns it empty).
-#[wasm_bindgen]
-pub struct ClusterResult(cluster::Level);
-
-#[wasm_bindgen]
-impl ClusterResult {
-    pub fn take_cluster_of(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.0.cluster_of)
-    }
-    pub fn take_x(&mut self) -> Vec<f64> {
-        std::mem::take(&mut self.0.x)
-    }
-    pub fn take_y(&mut self) -> Vec<f64> {
-        std::mem::take(&mut self.0.y)
-    }
-    pub fn take_count(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.0.count)
+    /// The clusters with cells `cell` units wide: `[cluster_of, count]` and `[x, y]`.
+    pub fn level(&self, cell: f64) -> Arrays {
+        let l = self.0.level(cell);
+        Arrays::new([l.cluster_of, l.count], [l.x, l.y])
     }
 }

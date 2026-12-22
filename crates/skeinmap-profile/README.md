@@ -18,7 +18,8 @@ node crates/skeinmap-profile/dump-scene.mjs         # target/profile-data/{10000
 cd crates/skeinmap-profile
 cargo build --release
 ./target/release/skeinmap-profile profile 1000000 10 ../../target/profile/run.json
-cargo spanscope ../../target/profile/run.json --output ../../target/profile/report
+cargo spanscope ../../target/profile/run.json --output ../../target/profile/report \
+  [--baseline ../../target/profile/baseline.json]
 python3 summarize.py ../../target/profile/run.json [../../target/profile/baseline.json]
 ```
 
