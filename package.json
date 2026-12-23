@@ -163,10 +163,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/acme/skeinmap.git"
+    "url": "git+https://github.com/GNP50/skeinmap.git"
   },
-  "homepage": "https://github.com/acme/skeinmap#readme",
+  "homepage": "https://github.com/GNP50/skeinmap#readme",
   "bugs": {
-    "url": "https://github.com/acme/skeinmap/issues"
+    "url": "https://github.com/GNP50/skeinmap/issues"
   }
 }
