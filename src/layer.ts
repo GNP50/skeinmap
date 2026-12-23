@@ -7,6 +7,7 @@ import { createIconTiles, iconScaleOf } from './icons'
 import { kernels, onKernelsChange } from './kernels/index'
 import { lodFits, type GridBuilder, type LodGeometry, type LodLevel, type Simplifier } from './kernels/types'
 import { placeLabels, type LabelCandidate } from './labels'
+import { LEVEL_WORTH } from './lod/estimate'
 import { createLodProvider, type LodProvider } from './lod/provider'
 import { MERCATOR_WORLD, mercatorUnitsPerMeter } from './projection'
 import { baseRadius, baseWidth, drawCanvas2d, tracePath, type ClipEdge } from './render/canvas2d'
@@ -189,6 +190,17 @@ const raf: (cb: () => void) => number =
     : (cb) => setTimeout(cb, 16) as unknown as number
 const caf: (id: number) => void =
   typeof cancelAnimationFrame === 'function' ? (id) => cancelAnimationFrame(id) : (id) => clearTimeout(id)
+/** Run `cb` once the browser has shown the current frame and has time to spare. */
+const whenIdle: (cb: () => void) => () => void =
+  typeof requestIdleCallback === 'function'
+    ? (cb) => {
+        const id = requestIdleCallback(cb, { timeout: 500 })
+        return () => cancelIdleCallback(id)
+      }
+    : (cb) => {
+        const id = setTimeout(cb, 50)
+        return () => clearTimeout(id)
+      }
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now())
 
 /**
@@ -697,6 +709,11 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
 
   function onLodLevel(sceneId: number, level: LodLevel) {
     if (!gl || sceneId !== lodSceneId) return
+    addLevel(gl, level)
+    scheduleRedraw()
+  }
+
+  const addLevel = (gl: GlRenderer, level: LodLevel) => {
     lodPending.delete(level.zoom)
     if (lodOrder) {
       const { nodes, edges } = lodOrder
@@ -710,8 +727,19 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     }
     // A level that barely shrinks the scene is not worth a second copy on the GPU.
     const size = level.nodes.length + level.segEdge.length
-    gl.setLevel(level.zoom, size < gl.fullSize * 0.6 ? level : null)
-    scheduleRedraw()
+    gl.setLevel(level.zoom, size < gl.fullSize * LEVEL_WORTH ? level : null)
+  }
+
+  let cancelFullUpload: (() => void) | null = null
+  /** After a first frame drawn from a level of detail: upload the full scene, so that the
+   *  next zoom can draw it while its own level is computed. */
+  const scheduleFullUpload = () => {
+    cancelFullUpload?.()
+    cancelFullUpload = whenIdle(() => {
+      cancelFullUpload = null
+      // A new scene is about to be painted: its positions may already be in our arrays.
+      if (gl && !glGeometryStale) gl.uploadFull()
+    })
   }
 
   /** Elements restyled since the levels were binned are drawn on top, so a selection
@@ -1159,11 +1187,17 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       if (lod && lodStyles && lo && !spread) {
         // A pitched view magnifies its foreground: one level finer.
         const z = levelZoomOf(view) + (camera && view.camera!.pitch > 0 ? 1 : 0)
-        if (gl.hasLevel(z)) levelZoom = z
-        else if (!lodPending.has(z) && z <= (lo.maxZoom ?? 15) && lodFits(unitBounds, z)) {
-          lodPending.add(z)
-          lod.request(lodSceneId, z)
+        if (!gl.hasLevel(z) && !lodPending.has(z) && z <= (lo.maxZoom ?? 15) && lodFits(unitBounds, z)) {
+          // With no full scene on the GPU yet, the level comes first: the WebAssembly kernels
+          // compute it in about the time it takes to upload the scene (TypeScript is slower).
+          const level = !gl.hasFull && kernels().name === 'wasm' ? lod.compute(z) : null
+          if (level) addLevel(gl, level)
+          else {
+            lodPending.add(z)
+            lod.request(lodSceneId, z)
+          }
         }
+        if (gl.hasLevel(z)) levelZoom = z
       }
       lastLevel = levelZoom
       const [anchorX, anchorY] = anchorOf(view)
@@ -1186,6 +1220,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
         copiesOf(view),
       )
       lastDrawn = gl.lastDrawn
+      if (!gl.hasFull) scheduleFullUpload()
     } else if (ctx) {
       projectUnits()
       const camera = cameraFor(view)
@@ -1464,7 +1499,8 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     grid = null
     dropSimplifier()
     pathKeepKey = ''
-    if (lod) startLod()
+    // Levels made by the other kernels are the same: keep them.
+    lod?.kernelsChanged()
     scheduleRedraw()
   })
 
@@ -1560,6 +1596,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       destroyed = true
       if (frame) caf(frame)
       if (hoverFrame) caf(hoverFrame)
+      cancelFullUpload?.()
       offKernels()
       detach()
       adapter.cursorTarget.style.cursor = ''

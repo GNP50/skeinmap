@@ -108,9 +108,10 @@ machine without a GPU; on GPU hardware Chromium would keep those canvases accele
 - deck.gl's `pickObject` renders a picking pass, which software GL makes expensive; on a GPU it
   takes milliseconds. skeinmap and MapLibre pick on the CPU from an index.
 - Leaflet's canvas renderer keeps one object per element; at 1M elements it is not run.
-- skeinmap's first frame (WebGL2) draws the whole scene: levels of detail are computed after it,
-  in the worker. Under software GL that full draw of ~1M instances is why its 1M first frame
-  is the slowest of the table.
+- In the run below, skeinmap's first frame (WebGL2) drew the whole scene, with levels of detail
+  computed after it in the worker. Under software GL that full draw of ~1M instances is why its
+  1M first frame is the slowest of the table. Since then the first frame is drawn from a level
+  computed on the main thread; the table has not been measured again.
 - skeinmap's worker is the package's own `skeinmap/lod-worker` module used as the worker entry
   (with the WebAssembly URL posted to it, as the demo does). The two-line worker file suggested
   in `docs/guide/frameworks.md` (`import 'skeinmap/lod-worker'`) is removed by Vite's production

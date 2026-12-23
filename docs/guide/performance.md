@@ -40,6 +40,9 @@ has loaded, and can run in a worker. See [WebAssembly kernels](../concepts/wasm.
 - **Call `initWasm()` early**, without awaiting it, and with Vite add
   `optimizeDeps.exclude: ['skeinmap']` so it actually loads in development. Check
   `wasmStatus()` / `layer.stats.kernels`.
+- **For the fastest first frame of a very large scene, do await it** before `createGraphLayer` or
+  `setScene`: with WebAssembly a zoomed-out first frame draws a
+  [level of detail](../concepts/rendering.md#level-of-detail) instead of every element.
 - **Move level-of-detail computation to a worker** for scenes in the hundreds of thousands,
   so zooming into a new level never stalls the main thread. See
   [Computing levels in a worker](../concepts/rendering.md#computing-levels-in-a-worker).

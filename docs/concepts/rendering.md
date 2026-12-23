@@ -75,6 +75,10 @@ The result is visually indistinguishable from the full scene at that zoom. Detai
 
 - Levels are computed asynchronously (see below); the full scene is drawn until a level
   arrives, then the frame switches to it.
+- The first frame of a scene is the exception. With the WebAssembly kernels active, its level is
+  computed before drawing, on the main thread, and the full scene goes to the GPU once the
+  browser is idle. When a sample of the scene says the level would leave little out, or on the
+  TypeScript kernels, the first frame draws the full scene.
 - A level that keeps 60% or more of the full scene is not uploaded: the full scene is drawn
   instead (`stats.lodZoom` shows which level the last frame used, `null` for the full
   scene).
