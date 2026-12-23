@@ -31,7 +31,9 @@ API reference: `npm run docs:api` builds it into `docs/api/`
   rewrites bytes or the table, never geometry.
 - **Picking without a scan.** Hover and click query a grid in absolute pixels that survives
   panning. Tooltips (text, or escaped HTML with a ready-made card), a hover outline, `onHover`.
-- **Labels** placed greedily by priority on an occupancy grid, so dense views stay readable.
+- **Labels** on nodes and along edges, placed greedily by priority on an occupancy grid, so dense
+  views stay readable.
+- **Icons** on nodes, from a URL, an image or a canvas, on both backends.
 - **Filters** hide nodes or edges with a byte mask (`setFilter`), without rebuilding the scene.
 - **Per-element colours and sizes** (`nodeColor`, `nodeRadius`, `edgeColor`, `edgeWidth`) on top
   of the style table, and **arrowheads** for directed edges.

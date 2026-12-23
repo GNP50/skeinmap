@@ -25,6 +25,9 @@ instanced draw calls, so the cost of a frame no longer grows with the number of 
 - **Edges** are instanced quads, one per segment; a routed edge is one instance per path
   segment. The fragment shader measures the distance to the segment, so caps are round and
   widths are exact. Dashed styles use the same 2 on / 4 off pattern as Canvas 2D.
+- **Icons** are layers of one texture array with mipmaps, sampled in the node's fragment shader, so
+  a node with an icon costs no extra draw call and stacks like any other. The shader and the texture
+  are created when a style first has an icon.
 - **Styles** are uniform arrays of 32 entries indexed by the per-element style byte. A
   restyle re-uploads the bytes, never the positions.
 - **Draw order** follows the scene: all edges, then all nodes, each lowest
@@ -124,6 +127,7 @@ offset.
 - Canvas state (colour, width, dash) changes once per run of equal styles. Build scenes
   grouped by style — all edges of style 0, then style 1, and so on — and a frame needs a
   handful of state changes instead of one per element.
+- Nodes with an [icon](./styles.md#icons) are drawn one by one, like those with their own colour.
 - Polylines are simplified per zoom with Douglas–Peucker at a tolerance of half a pixel, so a
   long route drawn at country scale costs a few points rather than thousands. Disable with
   `simplify: false`. Simplification is a [kernel](./wasm.md), computed once per zoom level

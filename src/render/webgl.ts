@@ -1,7 +1,9 @@
 import { NEAR } from '../camera'
 import type { Stacking } from '../elevation'
+import { ICON_TILE, MIN_ICON_PX, iconScaleOf } from '../icons'
 import { HIDDEN, isRouted, type Scene } from '../scene'
 import { FALLBACK_EDGE_STYLE, FALLBACK_NODE_STYLE, MAX_STYLES, parseCssColor, type SceneStyles } from '../styles'
+import { baseRadius } from './canvas2d'
 
 /**
  * WebGL2 backend: the whole scene lives on the GPU, and a pan or zoom is a handful of
@@ -18,6 +20,8 @@ import { FALLBACK_EDGE_STYLE, FALLBACK_NODE_STYLE, MAX_STYLES, parseCssColor, ty
  *   Mercator map; subtracting the view centre in both parts keeps it sub-pixel.
  * - Styles are uniform arrays indexed by the per-element style byte, so a selection is a
  *   byte write plus re-uploading the style bytes, never the positions.
+ * - Icons are layers of a texture array, one per node style, sampled by a second build of the
+ *   node program that exists only once a style has an icon.
  *
  * Draw order follows the scene (edges, then nodes, each by elevation, then index). One difference
  * from Canvas 2D: overlapping segments of a translucent style accumulate opacity.
@@ -69,6 +73,8 @@ export interface UnitPositions {
 export interface GlRenderer {
   setGeometry(scene: Scene, units: UnitPositions, stacking: Stacking): void
   setStyles(scene: Scene, styles: SceneStyles): void
+  /** One icon tile per node style (see `IconTiles`). */
+  setIcons(styles: SceneStyles, tiles: readonly (HTMLCanvasElement | null)[]): void
   setLevel(zoom: number, subset: InstanceSubset | null): void
   hasLevel(zoom: number): boolean
   dropLevels(): void
@@ -112,7 +118,8 @@ bool clipNear(inout vec3 a, inout vec3 b) {
   return true;
 }`
 
-const NODE_VS = `#version 300 es
+/** The node shaders; `icons` adds the icon over the disc. */
+const nodeVs = (icons: boolean) => `#version 300 es
 layout(location=0) in vec2 a_corner;
 layout(location=1) in vec4 a_pos;
 layout(location=2) in uint a_style;
@@ -128,6 +135,12 @@ flat out float v_r;
 flat out float v_sw;
 flat out vec4 v_fill;
 flat out vec4 v_stroke;
+${
+  icons
+    ? `uniform float u_icon[${MAX_STYLES}];
+flat out vec2 v_icon;`
+    : ''
+}
 ${VIEW}
 void main() {
   v_local = vec2(0.0);
@@ -135,6 +148,7 @@ void main() {
   v_sw = 0.0;
   v_fill = vec4(0.0);
   v_stroke = vec4(0.0);
+  ${icons ? 'v_icon = vec2(0.0);' : ''}
   vec3 v = toView(a_pos, a_z);
   if (a_style == ${HIDDEN}u || v.z < near()) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -145,6 +159,15 @@ void main() {
   float r = max(1.0, (a_size > 0.0 ? a_size : u_radius[s]) * u_scale);
   float sw = u_strokeW[s];
   float outer = r + sw * 0.5 + 1.0;
+  ${
+    icons
+      ? `float side = 2.0 * r * u_icon[s];
+  if (side >= ${MIN_ICON_PX}.0) {
+    v_icon = vec2(side, float(s));
+    outer = max(outer, side * 0.5);
+  }`
+      : ''
+  }
   v_local = a_corner * outer;
   v_r = r;
   v_sw = sw;
@@ -154,8 +177,9 @@ void main() {
   gl_Position = vec4(p.x / u_size.x * 2.0 - 1.0, 1.0 - p.y / u_size.y * 2.0, 0.0, 1.0);
 }`
 
-const NODE_FS = `#version 300 es
+const nodeFs = (icons: boolean) => `#version 300 es
 precision highp float;
+${icons ? 'precision highp sampler2DArray;\nuniform sampler2DArray u_icons;\nflat in vec2 v_icon;' : ''}
 in vec2 v_local;
 flat in float v_r;
 flat in float v_sw;
@@ -169,6 +193,17 @@ void main() {
   if (v_sw > 0.0) {
     float strokeCov = clamp(v_sw * 0.5 + 0.5 - abs(dist - v_r), 0.0, 1.0) * v_stroke.a;
     c = vec4(v_stroke.rgb, 1.0) * strokeCov + c * (1.0 - strokeCov);
+  }
+  ${
+    icons
+      ? `vec2 dx = dFdx(v_local);
+  vec2 dy = dFdy(v_local);
+  vec2 uv = v_local / max(v_icon.x, 1.0) + 0.5;
+  if (v_icon.x > 0.0 && uv == clamp(uv, 0.0, 1.0)) {
+    vec4 t = textureGrad(u_icons, vec3(uv, v_icon.y), dx / v_icon.x, dy / v_icon.x);
+    c = t + c * (1.0 - t.a);
+  }`
+      : ''
   }
   if (c.a <= 0.0) discard;
   o = c;
@@ -421,14 +456,15 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
   let edgeProgram: WebGLProgram
   let arrowProgram: WebGLProgram
   try {
-    nodeProgram = compile(gl, NODE_VS, NODE_FS)
+    nodeProgram = compile(gl, nodeVs(false), nodeFs(false))
     edgeProgram = compile(gl, EDGE_VS, EDGE_FS)
     arrowProgram = compile(gl, ARROW_VS, ARROW_FS)
   } catch {
     return null
   }
   const common = ['u_centerHi', 'u_centerLo', 'u_k', 'u_rot', 'u_size', 'u_scale', 'u_anchor', 'u_cam', 'u_zScale']
-  const nodeU = uniforms(gl, nodeProgram, [...common, 'u_radius', 'u_strokeW', 'u_fill', 'u_stroke'])
+  const nodeNames = [...common, 'u_radius', 'u_strokeW', 'u_fill', 'u_stroke']
+  const nodeU = uniforms(gl, nodeProgram, nodeNames)
   const edgeU = uniforms(gl, edgeProgram, [...common, 'u_color', 'u_width', 'u_dashed'])
   const arrowU = uniforms(gl, arrowProgram, [...common, 'u_color', 'u_arrow'])
   // Per-element attributes read this constant when a scene has none: 0 = "use the style".
@@ -763,8 +799,7 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       col[k * 4 + 1] = (c >>> 16) & 255
       col[k * 4 + 2] = (c >>> 8) & 255
       col[k * 4 + 3] = c & 255
-      const own = sc.nodeRadius ? sc.nodeRadius[to] : 0
-      nr[k] = own > 0 ? own : (styles.nodes[sc.nodeStyle[to]] ?? FALLBACK_NODE_STYLE).radius
+      nr[k] = baseRadius(sc, styles, to)
     }
     for (const [buf, data] of [
       [arrowPos, pos],
@@ -791,6 +826,12 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     width: new Float32Array(MAX_STYLES),
     dashed: new Float32Array(MAX_STYLES),
   }
+
+  // Icons: nothing exists until a style has one. `false`: the program does not compile here.
+  let iconProgram: { program: WebGLProgram; u: Uniforms } | null | false = null
+  let iconTexture: WebGLTexture | null = null
+  const iconTable = new Float32Array(MAX_STYLES)
+  let uploadedTiles: (HTMLCanvasElement | null)[] = []
 
   let lastDrawn = 0
 
@@ -863,6 +904,47 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       if (overlay) uploadStyleBytes(overlay)
       for (const set of levels.values()) if (set) uploadStyleBytes(set)
     },
+    setIcons(styles, tiles) {
+      iconTable.fill(0)
+      if (lost || !tiles.some((t) => t)) return
+      if (iconProgram === null) {
+        try {
+          const program = compile(gl, nodeVs(true), nodeFs(true))
+          iconProgram = { program, u: uniforms(gl, program, [...nodeNames, 'u_icon', 'u_icons']) }
+        } catch {
+          iconProgram = false
+        }
+      }
+      if (!iconProgram) return
+      const target = gl.TEXTURE_2D_ARRAY
+      if (!iconTexture) {
+        iconTexture = gl.createTexture()
+        gl.bindTexture(target, iconTexture)
+        gl.texStorage3D(target, Math.log2(ICON_TILE) + 1, gl.RGBA8, ICON_TILE, ICON_TILE, MAX_STYLES)
+        gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+        gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+        gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      }
+      gl.bindTexture(target, iconTexture)
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+      let changed = false
+      for (let i = 0; i < Math.min(tiles.length, MAX_STYLES); i++) {
+        const tile = tiles[i]
+        if (!tile) continue
+        if (uploadedTiles[i] !== tile) {
+          try {
+            gl.texSubImage3D(target, 0, 0, 0, i, ICON_TILE, ICON_TILE, 1, gl.RGBA, gl.UNSIGNED_BYTE, tile)
+          } catch {
+            // An image of another origin loaded without CORS: WebGL may not read it.
+            continue
+          }
+          uploadedTiles[i] = tile
+          changed = true
+        }
+        iconTable[i] = iconScaleOf(styles.nodes[i])
+      }
+      if (changed) gl.generateMipmap(target)
+    },
     setLevel(zoom, subset) {
       deleteSet(levels.get(zoom) ?? null)
       levels.set(zoom, subset && scene ? createSet(subset) : null)
@@ -927,12 +1009,19 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
           gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, arrowCount)
         }
 
-        gl.useProgram(nodeProgram)
-        setCommon(nodeU)
-        gl.uniform1fv(nodeU.u_radius, nodeTable.radius)
-        gl.uniform1fv(nodeU.u_strokeW, nodeTable.strokeW)
-        gl.uniform4fv(nodeU.u_fill, nodeTable.fill)
-        gl.uniform4fv(nodeU.u_stroke, nodeTable.stroke)
+        const withIcons = iconProgram && iconTable.some((s) => s > 0) ? iconProgram : null
+        const u = withIcons ? withIcons.u : nodeU
+        gl.useProgram(withIcons ? withIcons.program : nodeProgram)
+        setCommon(u)
+        gl.uniform1fv(u.u_radius, nodeTable.radius)
+        gl.uniform1fv(u.u_strokeW, nodeTable.strokeW)
+        gl.uniform4fv(u.u_fill, nodeTable.fill)
+        gl.uniform4fv(u.u_stroke, nodeTable.stroke)
+        if (withIcons) {
+          gl.uniform1fv(u.u_icon, iconTable)
+          gl.uniform1i(u.u_icons, 0)
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, iconTexture)
+        }
         drawSet(base, 'nodes')
         if (overlay) drawSet(overlay, 'nodes')
       }
@@ -950,6 +1039,9 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       }
       gl.deleteVertexArray(arrowVao)
       gl.deleteProgram(nodeProgram)
+      if (iconProgram) gl.deleteProgram(iconProgram.program)
+      gl.deleteTexture(iconTexture)
+      uploadedTiles = []
       gl.deleteProgram(edgeProgram)
       gl.deleteProgram(arrowProgram)
       // Hand the context back now rather than at garbage collection: browsers cap live

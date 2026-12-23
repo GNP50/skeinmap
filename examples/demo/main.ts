@@ -47,6 +47,8 @@ const busyEl = $<HTMLDivElement>('#busy')
 const importButton = $<HTMLButtonElement>('#import')
 const box = {
   labels: $<HTMLInputElement>('#labels'),
+  edgeLabels: $<HTMLInputElement>('#edge-labels'),
+  icons: $<HTMLInputElement>('#icons'),
   hideMinor: $<HTMLInputElement>('#hide-minor'),
   degreeColour: $<HTMLInputElement>('#degree-colour'),
   elevation: $<HTMLInputElement>('#elevation'),
@@ -99,8 +101,14 @@ $<HTMLButtonElement>('#theme').addEventListener('click', () => {
   }
 })
 
+/** A building, drawn for the hubs in the colour of their ring. */
+const HUB_ICON = `data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">' +
+    '<path fill-rule="evenodd" d="M4 22V6l8-4 8 4v16h-6v-5h-4v5zM8 8v2h2V8zm6 0v2h2V8zm-6 4v2h2v-2zm6 0v2h2v-2z"/></svg>',
+)}`
+
 /** The style table, from CSS custom properties, re-resolved only when the theme or the
- *  arrows toggle changes. */
+ *  arrows or icons toggle changes. */
 const styles = memoByTheme(
   (): SceneStyles => {
     const selected = cssVar('--demo-selected', '#db2777')
@@ -108,7 +116,13 @@ const styles = memoByTheme(
     return {
       nodes: [
         { radius: 2.4, fill: cssVar('--demo-node', '#0e7490') },
-        { radius: 5.5, fill: cssVar('--demo-hub', '#9a3412'), stroke: ring, strokeWidth: 1.5 },
+        {
+          radius: box.icons.checked ? 11 : 5.5,
+          fill: cssVar('--demo-hub', '#9a3412'),
+          stroke: ring,
+          strokeWidth: 1.5,
+          ...(box.icons.checked ? { icon: HUB_ICON, iconColor: ring } : {}),
+        },
         { radius: 7, fill: selected, stroke: ring, strokeWidth: 2 },
         { radius: 3.6, fill: selected },
         { radius: 4.2, fill: cssVar('--demo-boxed', '#2563eb'), stroke: ring, strokeWidth: 1 },
@@ -126,7 +140,7 @@ const styles = memoByTheme(
       ],
     }
   },
-  () => `${root.dataset.theme ?? ''}|${box.arrows.checked}`,
+  () => `${root.dataset.theme ?? ''}|${box.arrows.checked}|${box.icons.checked}`,
 )
 const overlayColors = () => ({
   text: cssVar('--demo-label', '#111'),
@@ -142,6 +156,7 @@ interface Dataset {
   degree: Uint32Array
   label(i: number): string | null
   priority(i: number): number
+  edgeLabel(e: number): string | null
   nodeTooltip(i: number): string
   edgeTooltip(e: number): string
   /** Hubs and nodes with four links or more: the filter's mask (1 visible, 0 hidden). */
@@ -174,6 +189,14 @@ function degreeColoursOf(degree: Uint32Array): Uint32Array {
   return out
 }
 
+/** The length of a backbone edge; other edges are not labelled. */
+function backboneKm(s: Scene, e: number): string | null {
+  if (s.edgeStyle[e] !== EDGE.backbone) return null
+  const a = s.edgeFrom[e]
+  const b = s.edgeTo[e]
+  return `${fmt(Math.round(haversineKm(s.nodeX[a], s.nodeY[a], s.nodeX[b], s.nodeY[b])))} km`
+}
+
 function syntheticDataset(g: SyntheticGraph): Dataset {
   const name = (i: number) => {
     const city = g.cities[g.nodeCity[i]].name
@@ -189,6 +212,7 @@ function syntheticDataset(g: SyntheticGraph): Dataset {
     // Hubs win collisions and stay candidates in dense views; other nodes are named only
     // when few enough are in view.
     priority: (i) => (g.localIndex[i] === 0 ? 2 : 0),
+    edgeLabel: (e) => backboneKm(g.scene, e),
     nodeTooltip: (i) =>
       tooltipCard(
         name(i),
@@ -279,6 +303,7 @@ function importedDataset(): Dataset {
     majorMask: majorMaskOf(scene, degree),
     label,
     priority: (i) => (scene.nodeStyle[i] === NODE.hub ? 2 : 0),
+    edgeLabel: (e) => backboneKm(scene, e),
     nodeTooltip: (i) =>
       tooltipCard(label(i) ?? `Node #${i}`, [
         ['feature', String(nodeFeature[i])],
@@ -414,11 +439,14 @@ function applyColours() {
 /** Metres of elevation per link: exaggerated, to show at the scale of a continent. */
 const METRES_PER_LINK = 4000
 
-/** Elevations by degree: a flat view stacks by them, a pitched one lifts the nodes too. */
+/** Elevations by degree: a flat view stacks by them, a pitched one lifts the nodes too.
+ *  Otherwise hubs with an icon are put one metre up, over the nodes around them. */
 function applyElevation() {
   const d = data()
   if (!d) return
-  d.scene.nodeZ = box.elevation.checked ? Float64Array.from(d.degree, (n) => n * METRES_PER_LINK) : undefined
+  if (box.elevation.checked) d.scene.nodeZ = Float64Array.from(d.degree, (n) => n * METRES_PER_LINK)
+  else if (box.icons.checked) d.scene.nodeZ = Float64Array.from(d.scene.nodeStyle, (s) => (s === NODE.hub ? 1 : 0))
+  else d.scene.nodeZ = undefined
 }
 
 /** Integer zoom of the view: one unit is `2^zoom` pixels, the unit of the cluster index. */
@@ -462,6 +490,9 @@ function updateClusters(force = false) {
   layer.setScene(view.scene)
 }
 
+/** Distances along the backbone; clusters have edges of their own, without any. */
+const edgeLabel = (e: number) => (clusters ? null : (data()?.edgeLabel(e) ?? null))
+
 // ── Layer ───────────────────────────────────────────────────────────────────────
 /** The callbacks read the current mode on every call, so switching between the dataset
  *  and its clusters needs no setOptions. */
@@ -480,6 +511,7 @@ function createLayer(a: MapAdapter, d: Dataset): GraphLayer {
       return n > 1 ? fmt(n) : d.label(clusters.view.members(i)[0])
     },
     labelPriority: (i) => (clusters ? (clusters.view.counts[i] > 1 ? 2 : 0) : d.priority(i)),
+    edgeLabel: box.edgeLabels.checked ? edgeLabel : undefined,
     tooltipHtml: true,
     nodeTooltip: (i) => {
       if (!clusters) return d.nodeTooltip(i)
@@ -778,13 +810,18 @@ box.labels.addEventListener('change', () => layer?.setOptions({ labels: box.labe
 box.worldCopies.addEventListener('change', () => layer?.setOptions({ worldCopies: box.worldCopies.checked }))
 box.worker.addEventListener('change', () => void mount())
 box.arrows.addEventListener('change', () => layer?.restyle())
+box.edgeLabels.addEventListener('change', () =>
+  layer?.setOptions({ edgeLabel: box.edgeLabels.checked ? edgeLabel : undefined }),
+)
 box.degreeColour.addEventListener('change', applyColours)
-box.elevation.addEventListener('change', () => {
-  applyElevation()
-  rebuildClusterIndex()
-  if (clusterIndex) updateClusters(true)
-  else layer?.setScene(layer.scene)
-})
+for (const toggle of [box.elevation, box.icons]) {
+  toggle.addEventListener('change', () => {
+    applyElevation()
+    rebuildClusterIndex()
+    if (clusterIndex) updateClusters(true)
+    else layer?.setScene(layer.scene)
+  })
+}
 box.hideMinor.addEventListener('change', () => {
   if (clusters) {
     rebuildClusterIndex()
