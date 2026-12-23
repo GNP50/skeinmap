@@ -58,6 +58,12 @@ export class Recording2d {
   fillText(...a: unknown[]) {
     this.rec('fillText', a)
   }
+  drawImage(...a: unknown[]) {
+    this.rec('drawImage', a)
+  }
+  fillRect(...a: unknown[]) {
+    this.rec('fillRect', a)
+  }
   measureText(text: string) {
     return { width: text.length * 6 }
   }

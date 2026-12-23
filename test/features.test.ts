@@ -275,7 +275,7 @@ describe('pan/zoom keyboard and box selection', () => {
     layers.push(layer)
     const pe = (type: string, x: number, y: number) => {
       const e = new MouseEvent(type, { clientX: x, clientY: y, shiftKey: true, bubbles: true })
-      Object.defineProperty(e, 'pointerId', { value: 3 })
+      Object.defineProperty(e, 'pointerId', { value: 1 })
       el.dispatchEvent(e)
     }
     pe('pointerdown', 50, 50)

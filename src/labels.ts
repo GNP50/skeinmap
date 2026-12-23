@@ -17,6 +17,8 @@ export interface LabelCandidate {
   width: number
   /** Higher wins a collision. */
   priority: number
+  /** Rotation of the text around `(x, baseline)`, in radians, clockwise. Default 0. */
+  angle?: number
 }
 
 export interface LabelPlacementOptions {
@@ -62,6 +64,10 @@ export function placeLabels(candidates: readonly LabelCandidate[], options: Labe
   for (const k of order) {
     if (placed.length >= maxLabels) break
     const c = candidates[k]
+    if (c.angle) {
+      if (claimRotated(c, c.angle, { cells, cols, rows, cell, lineHeight, pad })) placed.push(c)
+      continue
+    }
     const cx0 = Math.max(0, Math.floor((c.x - c.width / 2 - pad) / cell))
     const cx1 = Math.min(cols - 1, Math.floor((c.x + c.width / 2 + pad) / cell))
     const cy0 = Math.max(0, Math.floor((c.baseline - lineHeight) / cell))
@@ -81,4 +87,47 @@ export function placeLabels(candidates: readonly LabelCandidate[], options: Labe
     placed.push(c)
   }
   return placed
+}
+
+interface Occupancy {
+  cells: Uint8Array
+  cols: number
+  rows: number
+  cell: number
+  lineHeight: number
+  pad: number
+}
+
+/** Claim the cells a rotated label's box touches, if there are any and all are free. */
+function claimRotated(c: LabelCandidate, angle: number, grid: Occupancy): boolean {
+  const { cells, cols, rows, cell, lineHeight, pad } = grid
+  const cos = Math.cos(angle)
+  const sin = Math.sin(angle)
+  // The box: from `lineHeight` above the baseline to 2 px below it, like a level one.
+  const halfW = c.width / 2 + pad
+  const halfH = (lineHeight + 2) / 2
+  const up = lineHeight / 2 - 1
+  const mx = c.x + sin * up
+  const my = c.baseline - cos * up
+  const reachX = Math.abs(cos) * halfW + Math.abs(sin) * halfH
+  const reachY = Math.abs(sin) * halfW + Math.abs(cos) * halfH
+  const cx0 = Math.max(0, Math.floor((mx - reachX) / cell))
+  const cx1 = Math.min(cols - 1, Math.floor((mx + reachX) / cell))
+  const cy0 = Math.max(0, Math.floor((my - reachY) / cell))
+  const cy1 = Math.min(rows - 1, Math.floor((my + reachY) / cell))
+  // Half a cell's extent along either axis of the box.
+  const half = (cell / 2) * (Math.abs(cos) + Math.abs(sin))
+  const touched: number[] = []
+  for (let cy = cy0; cy <= cy1; cy++) {
+    for (let cx = cx0; cx <= cx1; cx++) {
+      const dx = (cx + 0.5) * cell - mx
+      const dy = (cy + 0.5) * cell - my
+      if (Math.abs(cos * dx + sin * dy) >= halfW + half || Math.abs(cos * dy - sin * dx) >= halfH + half) continue
+      const i = cy * cols + cx
+      if (cells[i]) return false
+      touched.push(i)
+    }
+  }
+  for (const i of touched) cells[i] = 1
+  return touched.length > 0
 }

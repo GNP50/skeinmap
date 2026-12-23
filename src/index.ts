@@ -24,6 +24,7 @@ export { SceneEditor } from './editor'
 export type { SceneChanges } from './update'
 export { FALLBACK_EDGE_STYLE, FALLBACK_NODE_STYLE, MAX_STYLES, packColor, parseCssColor } from './styles'
 export type { EdgeStyle, NodeStyle, Rgba, SceneStyles } from './styles'
+export type { IconSource } from './icons'
 export {
   IDENTITY,
   MAX_MERCATOR_LAT,

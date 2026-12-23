@@ -1,8 +1,10 @@
 import { NEAR } from '../camera'
 import type { Stacking } from '../elevation'
+import { ICON_TILE, MIN_ICON_PX, iconScaleOf } from '../icons'
 import { HIDDEN, isRouted, type Scene } from '../scene'
 import { growTo } from '../update'
 import { FALLBACK_EDGE_STYLE, FALLBACK_NODE_STYLE, MAX_STYLES, parseCssColor, type SceneStyles } from '../styles'
+import { baseRadius } from './canvas2d'
 
 /**
  * WebGL2 backend: the whole scene lives on the GPU, and a pan or zoom is a handful of
@@ -19,6 +21,8 @@ import { FALLBACK_EDGE_STYLE, FALLBACK_NODE_STYLE, MAX_STYLES, parseCssColor, ty
  *   Mercator map; subtracting the view centre in both parts keeps it sub-pixel.
  * - Styles are uniform arrays indexed by the per-element style byte, so a selection is a
  *   byte write plus re-uploading the style bytes, never the positions.
+ * - Icons are layers of a texture array, one per node style, sampled by a second build of the
+ *   node program that exists only once a style has an icon.
  *
  * Draw order follows the scene (edges, then nodes, each by elevation, then index). One difference
  * from Canvas 2D: overlapping segments of a translucent style accumulate opacity.
@@ -76,11 +80,19 @@ export interface GlRenderer {
    */
   update(units: UnitPositions, styles: SceneStyles, nodes: Iterable<number>, edges: Iterable<number>): boolean
   setStyles(scene: Scene, styles: SceneStyles): void
+  /** One icon tile per node style (see `IconTiles`). */
+  setIcons(styles: SceneStyles, tiles: readonly (HTMLCanvasElement | null)[]): void
   setLevel(zoom: number, subset: InstanceSubset | null): void
   hasLevel(zoom: number): boolean
   dropLevels(): void
   setOverlay(subset: InstanceSubset): void
+  /** Instances in the full scene, uploaded or not. */
   readonly fullSize: number
+  /** Whether the full scene is on the GPU. `setGeometry` leaves it out: a level of detail
+   *  can make the first frame without it. */
+  readonly hasFull: boolean
+  /** Put the full scene on the GPU; `draw` does it when it needs it. */
+  uploadFull(): void
   readonly lastDrawn: number
   /** Draw; `copies` are unit x offsets at which the scene is drawn again (world copies). */
   draw(view: GlView, levelZoom?: number | null, copies?: readonly number[]): void
@@ -119,7 +131,8 @@ bool clipNear(inout vec3 a, inout vec3 b) {
   return true;
 }`
 
-const NODE_VS = `#version 300 es
+/** The node shaders; `icons` adds the icon over the disc. */
+const nodeVs = (icons: boolean) => `#version 300 es
 layout(location=0) in vec2 a_corner;
 layout(location=1) in vec4 a_pos;
 layout(location=2) in uint a_style;
@@ -135,6 +148,12 @@ flat out float v_r;
 flat out float v_sw;
 flat out vec4 v_fill;
 flat out vec4 v_stroke;
+${
+  icons
+    ? `uniform float u_icon[${MAX_STYLES}];
+flat out vec2 v_icon;`
+    : ''
+}
 ${VIEW}
 void main() {
   v_local = vec2(0.0);
@@ -142,6 +161,7 @@ void main() {
   v_sw = 0.0;
   v_fill = vec4(0.0);
   v_stroke = vec4(0.0);
+  ${icons ? 'v_icon = vec2(0.0);' : ''}
   vec3 v = toView(a_pos, a_z);
   if (a_style == ${HIDDEN}u || v.z < near()) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -152,6 +172,15 @@ void main() {
   float r = max(1.0, (a_size > 0.0 ? a_size : u_radius[s]) * u_scale);
   float sw = u_strokeW[s];
   float outer = r + sw * 0.5 + 1.0;
+  ${
+    icons
+      ? `float side = 2.0 * r * u_icon[s];
+  if (side >= ${MIN_ICON_PX}.0) {
+    v_icon = vec2(side, float(s));
+    outer = max(outer, side * 0.5);
+  }`
+      : ''
+  }
   v_local = a_corner * outer;
   v_r = r;
   v_sw = sw;
@@ -161,8 +190,9 @@ void main() {
   gl_Position = vec4(p.x / u_size.x * 2.0 - 1.0, 1.0 - p.y / u_size.y * 2.0, 0.0, 1.0);
 }`
 
-const NODE_FS = `#version 300 es
+const nodeFs = (icons: boolean) => `#version 300 es
 precision highp float;
+${icons ? 'precision highp sampler2DArray;\nuniform sampler2DArray u_icons;\nflat in vec2 v_icon;' : ''}
 in vec2 v_local;
 flat in float v_r;
 flat in float v_sw;
@@ -176,6 +206,17 @@ void main() {
   if (v_sw > 0.0) {
     float strokeCov = clamp(v_sw * 0.5 + 0.5 - abs(dist - v_r), 0.0, 1.0) * v_stroke.a;
     c = vec4(v_stroke.rgb, 1.0) * strokeCov + c * (1.0 - strokeCov);
+  }
+  ${
+    icons
+      ? `vec2 dx = dFdx(v_local);
+  vec2 dy = dFdy(v_local);
+  vec2 uv = v_local / max(v_icon.x, 1.0) + 0.5;
+  if (v_icon.x > 0.0 && uv == clamp(uv, 0.0, 1.0)) {
+    vec4 t = textureGrad(u_icons, vec3(uv, v_icon.y), dx / v_icon.x, dy / v_icon.x);
+    c = t + c * (1.0 - t.a);
+  }`
+      : ''
   }
   if (c.a <= 0.0) discard;
   o = c;
@@ -399,6 +440,16 @@ export function rangesOf(slots: number[], count: number): Range[] | null {
   return out
 }
 
+/** Segments of the edges from `from` on: one per straight edge, one per step of a routed one. */
+function segmentCount(sc: Scene, from = 0): number {
+  const starts = sc.edgePathStart
+  const ends = sc.edgePathEnd
+  if (!starts || !ends) return sc.edgeCount - from
+  let segs = 0
+  for (let e = from; e < sc.edgeCount; e++) segs += Math.max(1, ends[e] - starts[e] - 1)
+  return segs
+}
+
 /** The full scene's instances: every node, one segment per straight edge and one per
  *  polyline segment of a routed edge, in drawing order. */
 export function fullSubset(sc: Scene, stacking?: Stacking): InstanceSubset {
@@ -406,8 +457,7 @@ export function fullSubset(sc: Scene, stacking?: Stacking): InstanceSubset {
   const starts = sc.edgePathStart
   const ends = sc.edgePathEnd
   const routed = (e: number) => starts !== undefined && ends !== undefined && ends[e] - starts[e] >= 2
-  let segs = 0
-  for (let e = 0; e < sc.edgeCount; e++) segs += routed(e) ? ends![e] - starts![e] - 1 : 1
+  const segs = segmentCount(sc)
   const segEdge = new Uint32Array(segs)
   const segP0 = new Int32Array(segs)
   const segP1 = new Int32Array(segs)
@@ -486,14 +536,15 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
   let edgeProgram: WebGLProgram
   let arrowProgram: WebGLProgram
   try {
-    nodeProgram = compile(gl, NODE_VS, NODE_FS)
+    nodeProgram = compile(gl, nodeVs(false), nodeFs(false))
     edgeProgram = compile(gl, EDGE_VS, EDGE_FS)
     arrowProgram = compile(gl, ARROW_VS, ARROW_FS)
   } catch {
     return null
   }
   const common = ['u_centerHi', 'u_centerLo', 'u_k', 'u_rot', 'u_size', 'u_scale', 'u_anchor', 'u_cam', 'u_zScale']
-  const nodeU = uniforms(gl, nodeProgram, [...common, 'u_radius', 'u_strokeW', 'u_fill', 'u_stroke'])
+  const nodeNames = [...common, 'u_radius', 'u_strokeW', 'u_fill', 'u_stroke']
+  const nodeU = uniforms(gl, nodeProgram, nodeNames)
   const edgeU = uniforms(gl, edgeProgram, [...common, 'u_color', 'u_width', 'u_dashed'])
   const arrowU = uniforms(gl, arrowProgram, [...common, 'u_color', 'u_arrow'])
   // Per-element attributes read this constant when a scene has none: 0 = "use the style".
@@ -523,8 +574,9 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
   let unitPY: Float64Array = new Float64Array(0)
   let unitZ: Float64Array | null = null
   let unitPZ: Float64Array | null = null
-  let nodeOrder: Uint32Array | null = null
   let edgeOrder: Uint32Array | null = null
+  let order: Stacking | undefined
+  let fullSize = 0
 
   /**
    * Fill `buf`, which has room for `room` instances, with the data of all of them (`range`
@@ -650,11 +702,13 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     else write(set)
   }
 
+  const segFinder = (set: InstanceSet): Finder => (set.findSeg ??= finder(set.subset.segEdge, set.segCount, !edgeOrder))
+
   /** Upload again the instances of `nodes` and `edges` that `set` has. */
   const refresh = (set: InstanceSet, nodes: Iterable<number>, edges: Iterable<number>) => {
     const { subset, nodeCount, segCount } = set
-    set.findNode ??= finder(subset.nodes, nodeCount, !nodeOrder)
-    set.findSeg ??= finder(subset.segEdge, segCount, !edgeOrder)
+    set.findNode ??= finder(subset.nodes, nodeCount, !order?.nodeOrder)
+    const findSeg = segFinder(set)
     const slots: number[] = []
     for (const i of nodes) {
       const s = set.findNode(i)
@@ -663,21 +717,32 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     upload(set, slots, nodeCount, uploadNodes)
     const segs: number[] = []
     for (const e of edges) {
-      const first = set.findSeg(e)
+      const first = findSeg(e)
       if (first >= 0) for (let s = first; s < segCount && subset.segEdge[s] === e; s++) segs.push(s)
     }
     upload(set, segs, segCount, uploadSegs)
   }
 
-  /** Whether edge `e` still has the segments `set`, a full one, holds for it. */
-  const sameSegs = (set: InstanceSet, e: number): boolean => {
-    const { segEdge, segP0 } = set.subset
+  /** Whether the segments the sets hold for edge `e` are still on its path. */
+  const keepsSegs = (e: number): boolean => {
     const routed = isRouted(scene!, e)
     const start = routed ? scene!.edgePathStart![e] : -1
-    const last = routed ? scene!.edgePathEnd![e] - start - 2 : 0
-    const s = set.findSeg!(e)
-    const end = s + last + 1
-    return segP0[s] === start && segEdge[s + last] === e && (end >= set.segCount || segEdge[end] !== e)
+    const last = routed ? scene!.edgePathEnd![e] - 1 : -1
+    for (const set of [full, overlay, ...levels.values()]) {
+      if (!set) continue
+      const { segEdge, segP0, segP1 } = set.subset
+      let s = segFinder(set)(e)
+      if (s < 0) continue // a level may leave the edge out
+      // The full scene has every segment: its first and last tell of any change.
+      const first = segP0[s]
+      let end = first
+      for (; s < set.segCount && segEdge[s] === e; s++) {
+        if (segP0[s] < start || segP1[s] > last || segP0[s] < 0 !== !routed) return false
+        end = segP1[s]
+      }
+      if (set === full && (first !== start || end !== last)) return false
+    }
+    return true
   }
 
   /** Add the scene's elements past those of `set`, a full one in index order. */
@@ -917,8 +982,7 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
         splitInto(pos, k * 8 + 4, unitX[from], unitY[from])
         zs[k * 2 + 1] = unitZ ? unitZ[from] : 0
       }
-      const own = sc.nodeRadius ? sc.nodeRadius[to] : 0
-      nr[k] = own > 0 ? own : (styles.nodes[sc.nodeStyle[to]] ?? FALLBACK_NODE_STYLE).radius
+      nr[k] = baseRadius(sc, styles, to)
     }
     put(arrowPos, pos, n, arrowRoom, range)
     put(arrowStyle, gatherBytes(sc.edgeStyle, list), n, arrowRoom, range)
@@ -941,9 +1005,16 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     dashed: new Float32Array(MAX_STYLES),
   }
 
+  // Icons: nothing exists until a style has one. `false`: the program does not compile here.
+  let iconProgram: { program: WebGLProgram; u: Uniforms } | null | false = null
+  let iconTexture: WebGLTexture | null = null
+  const iconTable = new Float32Array(MAX_STYLES)
+  let uploadedTiles: (HTMLCanvasElement | null)[] = []
+
   let lastDrawn = 0
-  /** Edges of the scene the full set was made for. */
-  let fullEdges = 0
+  /** The scene's counts at the last `setGeometry` or `update`. */
+  let knownNodes = 0
+  let knownEdges = 0
 
   const setUnits = (units: UnitPositions) => {
     unitX = units.x
@@ -952,6 +1023,10 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     unitPX = units.px
     unitPY = units.py
     unitPZ = units.pz
+  }
+
+  const uploadFull = () => {
+    if (!full && scene) full = createSet(fullSubset(scene, order))
   }
 
   const dropLevels = () => {
@@ -975,32 +1050,39 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       return lost || gl.isContextLost()
     },
     get fullSize() {
-      return full ? full.nodeCount + full.segCount : 0
+      return fullSize
     },
+    get hasFull() {
+      return full !== null
+    },
+    uploadFull,
     get lastDrawn() {
       return lastDrawn
     },
     setGeometry(sc, units, stacking) {
       scene = sc
       setUnits(units)
-      nodeOrder = stacking.nodeOrder
+      order = stacking
       edgeOrder = stacking.edgeOrder
+      fullSize = sc.nodeCount + segmentCount(sc)
+      knownNodes = sc.nodeCount
+      knownEdges = sc.edgeCount
       deleteSet(full)
+      full = null
       deleteSet(overlay)
       overlay = null
       dropLevels()
       arrowCount = 0
-      full = createSet(fullSubset(sc, stacking))
-      fullEdges = sc.edgeCount
     },
     update(units, styles, nodes, edges) {
-      if (!full || !scene) return false
+      if (!scene) return false
       setUnits(units)
-      full.findSeg ??= finder(full.subset.segEdge, full.segCount, !edgeOrder)
-      for (const e of edges) if (e < fullEdges && !sameSegs(full, e)) return false
+      for (const e of edges) if (e < knownEdges && !keepsSegs(e)) return false
       for (const set of [full, overlay, ...levels.values()]) if (set) refresh(set, nodes, edges)
-      append(full, fullEdges)
-      fullEdges = scene.edgeCount
+      if (full) append(full, knownEdges)
+      fullSize += scene.nodeCount - knownNodes + segmentCount(scene, knownEdges)
+      knownNodes = scene.nodeCount
+      knownEdges = scene.edgeCount
       updateArrows(styles, edges)
       return true
     },
@@ -1031,6 +1113,47 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       if (overlay) uploadStyleBytes(overlay)
       for (const set of levels.values()) if (set) uploadStyleBytes(set)
     },
+    setIcons(styles, tiles) {
+      iconTable.fill(0)
+      if (lost || !tiles.some((t) => t)) return
+      if (iconProgram === null) {
+        try {
+          const program = compile(gl, nodeVs(true), nodeFs(true))
+          iconProgram = { program, u: uniforms(gl, program, [...nodeNames, 'u_icon', 'u_icons']) }
+        } catch {
+          iconProgram = false
+        }
+      }
+      if (!iconProgram) return
+      const target = gl.TEXTURE_2D_ARRAY
+      if (!iconTexture) {
+        iconTexture = gl.createTexture()
+        gl.bindTexture(target, iconTexture)
+        gl.texStorage3D(target, Math.log2(ICON_TILE) + 1, gl.RGBA8, ICON_TILE, ICON_TILE, MAX_STYLES)
+        gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+        gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+        gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      }
+      gl.bindTexture(target, iconTexture)
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+      let changed = false
+      for (let i = 0; i < Math.min(tiles.length, MAX_STYLES); i++) {
+        const tile = tiles[i]
+        if (!tile) continue
+        if (uploadedTiles[i] !== tile) {
+          try {
+            gl.texSubImage3D(target, 0, 0, 0, i, ICON_TILE, ICON_TILE, 1, gl.RGBA, gl.UNSIGNED_BYTE, tile)
+          } catch {
+            // An image of another origin loaded without CORS: WebGL may not read it.
+            continue
+          }
+          uploadedTiles[i] = tile
+          changed = true
+        }
+        iconTable[i] = iconScaleOf(styles.nodes[i])
+      }
+      if (changed) gl.generateMipmap(target)
+    },
     setLevel(zoom, subset) {
       deleteSet(levels.get(zoom) ?? null)
       levels.set(zoom, subset && scene ? createSet(subset) : null)
@@ -1044,7 +1167,10 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       overlay = scene && (subset.nodes.length > 0 || subset.segEdge.length > 0) ? createSet(subset) : null
     },
     draw(view, levelZoom, copies) {
-      if (lost || !full) return
+      if (lost || !scene) return
+      const level = levelZoom != null ? levels.get(levelZoom) : null
+      if (!level) uploadFull()
+      const base = (level ?? full)!
       const w = Math.round(view.width * view.dpr)
       const h = Math.round(view.height * view.dpr)
       gl.viewport(0, 0, w, h)
@@ -1053,7 +1179,6 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       gl.enable(gl.BLEND)
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
 
-      const base = (levelZoom != null ? levels.get(levelZoom) : null) ?? full
       lastDrawn = base.nodeCount + base.segCount + (overlay ? overlay.nodeCount + overlay.segCount : 0)
 
       const cos = Math.cos(view.rotation)
@@ -1095,12 +1220,19 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
           gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, arrowCount)
         }
 
-        gl.useProgram(nodeProgram)
-        setCommon(nodeU)
-        gl.uniform1fv(nodeU.u_radius, nodeTable.radius)
-        gl.uniform1fv(nodeU.u_strokeW, nodeTable.strokeW)
-        gl.uniform4fv(nodeU.u_fill, nodeTable.fill)
-        gl.uniform4fv(nodeU.u_stroke, nodeTable.stroke)
+        const withIcons = iconProgram && iconTable.some((s) => s > 0) ? iconProgram : null
+        const u = withIcons ? withIcons.u : nodeU
+        gl.useProgram(withIcons ? withIcons.program : nodeProgram)
+        setCommon(u)
+        gl.uniform1fv(u.u_radius, nodeTable.radius)
+        gl.uniform1fv(u.u_strokeW, nodeTable.strokeW)
+        gl.uniform4fv(u.u_fill, nodeTable.fill)
+        gl.uniform4fv(u.u_stroke, nodeTable.stroke)
+        if (withIcons) {
+          gl.uniform1fv(u.u_icon, iconTable)
+          gl.uniform1i(u.u_icons, 0)
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, iconTexture)
+        }
         drawSet(base, 'nodes')
         if (overlay) drawSet(overlay, 'nodes')
       }
@@ -1118,6 +1250,9 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       }
       gl.deleteVertexArray(arrowVao)
       gl.deleteProgram(nodeProgram)
+      if (iconProgram) gl.deleteProgram(iconProgram.program)
+      gl.deleteTexture(iconTexture)
+      uploadedTiles = []
       gl.deleteProgram(edgeProgram)
       gl.deleteProgram(arrowProgram)
       // Hand the context back now rather than at garbage collection: browsers cap live

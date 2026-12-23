@@ -25,11 +25,12 @@ const styles: SceneStyles = {
 }
 ```
 
-| Node style              | Meaning                                 |
-| ----------------------- | --------------------------------------- |
-| `radius`                | Disc radius in CSS pixels               |
-| `fill`                  | Any CSS colour                          |
-| `stroke`, `strokeWidth` | Optional outline, centred on the radius |
+| Node style                       | Meaning                                 |
+| -------------------------------- | --------------------------------------- |
+| `radius`                         | Disc radius in CSS pixels               |
+| `fill`                           | Any CSS colour                          |
+| `stroke`, `strokeWidth`          | Optional outline, centred on the radius |
+| `icon`, `iconScale`, `iconColor` | Optional [icon](#icons) over the disc   |
 
 | Edge style | Meaning                                                      |
 | ---------- | ------------------------------------------------------------ |
@@ -48,6 +49,40 @@ selected, hovered and dimmed variants.
 Colours are parsed once and cached (`parseCssColor`). `#rgb`, `#rrggbb`, the alpha variants
 and `rgb()` / `rgba()` are parsed directly; anything else — `hsl()`, named colours,
 `color(...)` — goes through the browser's own parser on a 2D canvas.
+
+### Icons
+
+A node style with `icon` draws an image centred over the disc, on both backends:
+
+```ts
+const styles: SceneStyles = {
+  nodes: [
+    { radius: 3, fill: '#0e7490' },
+    { radius: 12, fill: '#9a3412', icon: '/icons/station.svg', iconColor: '#fff' }, // white on a disc
+    { radius: 12, fill: 'transparent', icon: '/icons/pin.png', iconScale: 1 }, // the icon alone
+  ],
+  edges: [{ color: '#64748b', width: 1 }],
+}
+```
+
+- `icon` is a URL (`data:` URLs included), an image, a canvas or an `ImageBitmap`. Until a URL has
+  loaded, or if it fails, only the disc is drawn. The layer repaints by itself when it arrives.
+- `iconScale` is the longer side of the icon as a fraction of the disc's diameter: 0.7 by default,
+  which fits inside the disc. Above 1 the icon is larger than the disc, and picking, the hover
+  outline, labels and arrowheads follow its size.
+- `iconColor` draws the icon as a silhouette in one colour. With a monochrome SVG, one file serves
+  every theme.
+
+Icons grow with the node, `nodeRadius` and `scale` included, and are left out when they would be
+smaller than 6 px. They belong to the style, so there are at most 32, and a node changes icon with its
+style byte.
+
+Things to know:
+
+- Images from another origin must be served with CORS headers. Without them a URL does not load, and
+  an image element you loaded yourself shows on Canvas 2D but not on WebGL.
+- Give SVG files a `width` and a `height`: some browsers draw nothing without them.
+- The image is read once, at 128 × 128 px. To change a canvas you drew yourself, pass a new one.
 
 ### Arrows
 

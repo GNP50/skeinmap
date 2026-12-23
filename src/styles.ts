@@ -1,3 +1,5 @@
+import type { IconSource } from './icons'
+
 /**
  * Style tables. Every node and edge carries one byte that indexes into a small table,
  * so restyling a selection is a byte write plus a repaint — never a rebuild of the
@@ -6,7 +8,7 @@
  * @module
  */
 
-/** How a node is drawn: a disc with an optional centred stroke. */
+/** How a node is drawn: a disc with an optional centred stroke and an optional icon. */
 export interface NodeStyle {
   /** Radius in CSS pixels (multiplied by the layer's `scale`). */
   radius: number
@@ -14,6 +16,15 @@ export interface NodeStyle {
   fill: string
   stroke?: string
   strokeWidth?: number
+  /**
+   * Image drawn centred over the disc: a URL, or an image or canvas. It is read once; to
+   * change it, put another one in the table. A `transparent` fill leaves only the icon.
+   */
+  icon?: IconSource
+  /** Longer side of the icon, as a fraction of the disc's diameter. Default 0.7 (inside the disc). */
+  iconScale?: number
+  /** Draw the icon as a silhouette in this CSS colour. Default: the image's own colours. */
+  iconColor?: string
 }
 
 /** How an edge is drawn: a round-capped line. */

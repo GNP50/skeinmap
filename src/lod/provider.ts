@@ -1,16 +1,23 @@
 import { kernels } from '../kernels/index'
 import type { LodComputer, LodGeometry, LodLevel } from '../kernels/types'
+import { levelLikelyWorth } from './estimate'
 import type { LodWorkerRequest, LodWorkerResponse } from './protocol'
 
 /**
  * Hands levels of detail to the layer: computed in a Web Worker when the caller supplies
  * one, otherwise inline on a later task (so the frame that asked is not the one that
  * pays). Asynchronous either way: the layer draws the full scene until a level arrives.
+ * The exception is `compute`, for a first frame that has no full scene to draw yet.
  */
 export interface LodProvider {
   /** New geometry; outstanding requests for the previous one are dropped. */
   setGeometry(sceneId: number, geometry: LodGeometry): void
   request(sceneId: number, zoom: number): void
+  /** The level for `zoom` of the current geometry, now and on this thread; null when it is
+   *  not likely to be worth drawing. */
+  compute(zoom: number): LodLevel | null
+  /** The active kernels changed: use them for the next levels. */
+  kernelsChanged(): void
   dispose(): void
 }
 
@@ -23,15 +30,24 @@ export function createLodProvider(
   const inFlight: { sceneId: number; zoom: number }[] = []
   const timers = new Set<ReturnType<typeof setTimeout>>()
 
+  const dropComputer = () => {
+    inline?.computer?.dispose()
+    if (inline) inline.computer = null
+  }
+
+  /** Created on first use with whichever kernels are active then. */
+  const levelOf = (g: NonNullable<typeof inline>, zoom: number): LodLevel => {
+    g.computer ??= kernels().createLod(g.geometry)
+    return g.computer.level(zoom)
+  }
+
   const computeInline = (sceneId: number, zoom: number) => {
     const g = inline
     if (!g || g.sceneId !== sceneId) return
     const t = setTimeout(() => {
       timers.delete(t)
       if (inline !== g) return
-      // Created on first use with whichever kernels are active then.
-      if (!g.computer) g.computer = kernels().createLod(g.geometry)
-      onLevel(sceneId, g.computer.level(zoom))
+      onLevel(sceneId, levelOf(g, zoom))
     }, 0)
     timers.add(t)
   }
@@ -57,7 +73,7 @@ export function createLodProvider(
 
   return {
     setGeometry(sceneId, geometry) {
-      inline?.computer?.dispose()
+      dropComputer()
       inline = { sceneId, geometry, computer: null }
       if (!worker) return
       // Copies, so the layer keeps its own arrays; the copies are transferred.
@@ -102,12 +118,20 @@ export function createLodProvider(
       }
       computeInline(sceneId, zoom)
     },
+    compute(zoom) {
+      if (!inline || !levelLikelyWorth(inline.geometry, zoom)) return null
+      const level = levelOf(inline, zoom)
+      // The worker makes the next ones: do not hold a second copy of the geometry for it.
+      if (worker) dropComputer()
+      return level
+    },
+    kernelsChanged: dropComputer,
     dispose() {
       worker?.terminate()
       worker = null
       for (const t of timers) clearTimeout(t)
       timers.clear()
-      inline?.computer?.dispose()
+      dropComputer()
       inline = null
     },
   }

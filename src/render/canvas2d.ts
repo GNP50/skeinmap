@@ -1,3 +1,4 @@
+import { ICON_TILE, MIN_ICON_PX, iconScaleOf } from '../icons'
 import { HIDDEN, isRouted, type Scene } from '../scene'
 import { FALLBACK_EDGE_STYLE, FALLBACK_NODE_STYLE, type SceneStyles } from '../styles'
 
@@ -43,6 +44,8 @@ export interface Canvas2dFrame {
   clip?: ClipEdge | null
   /** Draw over what is there instead of clearing first. */
   keep?: boolean
+  /** Icon of each node style (see `IconTiles`). */
+  icons?: readonly (HTMLCanvasElement | null)[]
   /** Scratch for the node level-of-detail bitmask, reused between frames. */
   scratch: { cells: Uint32Array }
 }
@@ -61,10 +64,12 @@ export function packedOf(colors: Uint32Array | undefined, i: number): number {
   return (c & 0xff) !== 0 ? c : 0
 }
 
-/** Radius of node `i` before scaling: its own size when it has one, else its style's. */
+/** Radius node `i` covers before scaling: its own size when it has one, else its style's,
+ *  or that of its icon when it is larger than the disc. */
 export function baseRadius(scene: Scene, styles: SceneStyles, i: number): number {
   const own = scene.nodeRadius ? scene.nodeRadius[i] : 0
-  return own > 0 ? own : (styles.nodes[scene.nodeStyle[i]] ?? FALLBACK_NODE_STYLE).radius
+  const s = styles.nodes[scene.nodeStyle[i]] ?? FALLBACK_NODE_STYLE
+  return (own > 0 ? own : s.radius) * Math.max(1, iconScaleOf(s))
 }
 
 /** Width of edge `e` before scaling: its own width when it has one, else its style's. */
@@ -303,6 +308,7 @@ function drawNodes(f: Canvas2dFrame, offX: number, offY: number): number {
   let lastNodeStyle = -1
   let open = false
   const order = f.nodeOrder
+  ctx.imageSmoothingQuality = 'high'
   const top = order ? topmostPerCell(f, order, offX, offY) : null
   const flush = () => {
     if (!open) return
@@ -336,8 +342,10 @@ function drawNodes(f: Canvas2dFrame, offX: number, offY: number): number {
     const s = styles.nodes[si] ?? FALLBACK_NODE_STYLE
     const r = Math.max(1, (ownRadius > 0 ? ownRadius : s.radius) * scale)
     drawn++
-    if (own) {
-      // Drawn on its own: its colour or size differs from the style's.
+    const side = f.icons?.[si] ? 2 * r * iconScaleOf(s) : 0
+    if (own || side >= MIN_ICON_PX) {
+      // Drawn on its own: its colour or size differs from the style's, or it has an icon,
+      // which goes under the next node.
       flush()
       lastNodeStyle = -1
       ctx.beginPath()
@@ -348,6 +356,9 @@ function drawNodes(f: Canvas2dFrame, offX: number, offY: number): number {
         ctx.strokeStyle = s.stroke
         ctx.lineWidth = s.strokeWidth!
         ctx.stroke()
+      }
+      if (side >= MIN_ICON_PX) {
+        ctx.drawImage(f.icons![si]!, 0, 0, ICON_TILE, ICON_TILE, x - side / 2, y - side / 2, side, side)
       }
       continue
     }

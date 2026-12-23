@@ -25,6 +25,9 @@ instanced draw calls, so the cost of a frame no longer grows with the number of 
 - **Edges** are instanced quads, one per segment; a routed edge is one instance per path
   segment. The fragment shader measures the distance to the segment, so caps are round and
   widths are exact. Dashed styles use the same 2 on / 4 off pattern as Canvas 2D.
+- **Icons** are layers of one texture array with mipmaps, sampled in the node's fragment shader, so
+  a node with an icon costs no extra draw call and stacks like any other. The shader and the texture
+  are created when a style first has an icon.
 - **Styles** are uniform arrays of 32 entries indexed by the per-element style byte. A
   restyle re-uploads the bytes, never the positions.
 - **Draw order** follows the scene: all edges, then all nodes, each lowest
@@ -72,6 +75,10 @@ The result is visually indistinguishable from the full scene at that zoom. Detai
 
 - Levels are computed asynchronously (see below); the full scene is drawn until a level
   arrives, then the frame switches to it.
+- The first frame of a scene is the exception. With the WebAssembly kernels active, its level is
+  computed before drawing, on the main thread, and the full scene goes to the GPU once the
+  browser is idle. When a sample of the scene says the level would leave little out, or on the
+  TypeScript kernels, the first frame draws the full scene.
 - A level that keeps 60% or more of the full scene is not uploaded: the full scene is drawn
   instead (`stats.lodZoom` shows which level the last frame used, `null` for the full
   scene).
@@ -124,6 +131,7 @@ offset.
 - Canvas state (colour, width, dash) changes once per run of equal styles. Build scenes
   grouped by style — all edges of style 0, then style 1, and so on — and a frame needs a
   handful of state changes instead of one per element.
+- Nodes with an [icon](./styles.md#icons) are drawn one by one, like those with their own colour.
 - Polylines are simplified per zoom with Douglas–Peucker at a tolerance of half a pixel, so a
   long route drawn at country scale costs a few points rather than thousands. Disable with
   `simplify: false`. Simplification is a [kernel](./wasm.md), computed once per zoom level

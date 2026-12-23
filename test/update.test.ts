@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AdapterEvents, LayerElements, MapAdapter, Viewport } from '../src/adapter'
 import { SceneEditor } from '../src/editor'
-import { tsKernels } from '../src/kernels/index'
+import { initWasm, resetWasmForTesting, tsKernels } from '../src/kernels/index'
 import { createGraphLayer, type GraphLayer, type GraphLayerOptions } from '../src/layer'
 import { IDENTITY, MERCATOR, mercatorUnit, type Projection } from '../src/projection'
 import { rangesOf } from '../src/render/webgl'
@@ -238,6 +239,24 @@ describe('updateScene', () => {
     expect(made.gl.uploaded).toBeGreaterThan(1_000_000)
   })
 
+  it('moves the labels of edges along', () => {
+    const b = new SceneBuilder()
+    b.node(100, 100)
+    b.node(500, 100)
+    b.edge(0, 1)
+    b.edge(0, 1, 0, [100, 100, 300, 100, 500, 100])
+    const editor = new SceneEditor(b.build())
+    const { layer, state } = make(editor.scene, { renderer: 'canvas', edgeLabel: (e) => (e === 1 ? 'x' : null) })
+    const overlay = contexts.get(document.querySelector('canvas.skeinmap-overlay')!)!
+    editor.setPath(1, [100, 400, 300, 400, 500, 400])
+    layer.updateScene(editor.takeChanges())
+    overlay.reset()
+    state.events!.view()
+    const text = overlay.calls.find((c) => c.name === 'fillText')!
+    expect(text.args[2]).toBeGreaterThan(380)
+    expect(text.args[2]).toBeLessThan(400)
+  })
+
   it('ignores indices that are not in the scene, and reloads for a lower count', () => {
     const scene = randomScene(50)
     const made = make(scene, { lod: false })
@@ -310,6 +329,39 @@ describe('updateScene', () => {
       expect(levels).toHaveBeenCalledTimes(2)
       expect(layer.stats.lodZoom).toBe(0)
       expect(picture(gl, state).nodes.filter((r) => r[0] === 604)).toHaveLength(1)
+    })
+
+    it('updates a first frame drawn from a level, and the full scene that comes after it', async () => {
+      await initWasm(readFileSync('src/wasm/pkg/skeinmap_wasm_bg.wasm'))
+      try {
+        const editor = new SceneEditor(dense())
+        editor.setPath(9, [200, 200, 400, 300, 500, 100])
+        const made = make(editor.scene, opts)
+        expect(made.layer.stats.lodZoom).toBe(0)
+        const instances = made.layer.stats.instances
+        expect(made.gl.uploaded).toBeLessThan(instances * 20) // all of it takes 25
+
+        editor.moveNode(3, 600, 500)
+        editor.addEdge(3, editor.addNode(700, 100), 0, [600, 500, 650, 300, 700, 100])
+        made.layer.updateScene(editor.takeChanges())
+        const { nodes, edges } = picture(made.gl, made.state)
+        expect(made.layer.stats.lodZoom).toBe(0)
+        expect(made.layer.stats.instances).toBe(instances + 3)
+        expect(nodes.some((r) => r[0] === 600 && r[1] === 500)).toBe(true)
+        expect(edges.some((r) => r[0] === 650 && r[4] === 700)).toBe(true)
+
+        // A path with other points cannot be patched into the level.
+        editor.setPath(9, [200, 200, 300, 550])
+        made.layer.updateScene(editor.takeChanges())
+        const after = picture(made.gl, made.state).edges
+        expect(after.some((r) => r[4] === 300 && r[5] === 550)).toBe(true)
+        expect(after.some((r) => r[0] === 400 && r[1] === 300)).toBe(false)
+
+        made.layer.setOptions({ lod: false })
+        expectLikeNew(made, { lod: false })
+      } finally {
+        resetWasmForTesting()
+      }
     })
 
     it('draws everything while much of the scene keeps changing', () => {

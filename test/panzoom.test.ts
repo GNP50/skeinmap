@@ -91,7 +91,7 @@ describe('createPanZoomAdapter', () => {
     })
     const pe = (type: string, x: number, y: number) => {
       const e = new MouseEvent(type, { clientX: x, clientY: y, bubbles: true })
-      Object.defineProperty(e, 'pointerId', { value: 7 })
+      Object.defineProperty(e, 'pointerId', { value: 1 })
       el.dispatchEvent(e)
     }
     pe('pointerdown', 101, 101)
