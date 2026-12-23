@@ -11,6 +11,7 @@ skeinmap works under a strict Content Security Policy. It never uses `eval`,
 | WebAssembly kernels       | `script-src 'wasm-unsafe-eval'`                                                | `initWasm()` resolves `false`; the TypeScript kernels keep running, with identical output |
 | Fetching the `.wasm` file | `connect-src` allowing its origin (usually `'self'`)                           | Same as above                                                                             |
 | Level-of-detail worker    | `worker-src` allowing the worker script (usually `'self'`)                     | The layer computes levels on the main thread                                              |
+| Icons given as URLs       | `img-src` allowing their origin (`data:` for data URLs)                        | Only the disc is drawn                                                                    |
 | Canvases, tooltip         | nothing: styles are set through the CSSOM, which `style-src` does not restrict | —                                                                                         |
 
 `'wasm-unsafe-eval'` allows compiling WebAssembly and nothing else. It is the directive

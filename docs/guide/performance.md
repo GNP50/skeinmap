@@ -57,7 +57,7 @@ has loaded, and can run in a worker. See [WebAssembly kernels](../concepts/wasm.
   once per run of equal styles.
 - **Pre-project paths** (`pathUnitX/pathUnitY`) when you rebuild scenes often and most
   polylines do not change.
-- **Keep callbacks cheap.** `nodeTooltip`, `nodeLabel` and `labelPriority` are called per
+- **Keep callbacks cheap.** `nodeTooltip`, `nodeLabel`, `edgeLabel` and the label priorities are called per
   hover change or per labelled node per frame; look values up, do not compute them.
 - **Mind labels on very large scenes.** Finding label candidates is a pass over every node
   per overlay paint. Return `null` from `nodeLabel` for nodes that will never be named, use
