@@ -239,6 +239,37 @@ describe('LOD', () => {
     }
   }
 
+  for (const n of SIZES) {
+    it(`matches exactly when heights are binned: ${n} nodes`, () => {
+      const g = makeGeometry(n, 41 + n)
+      const rnd = mulberry32(43 + n)
+      // Storeys, slopes, below the ground, and a few NaN; a scale of 1e-3 units per storey.
+      const heights = (count: number) =>
+        Float64Array.from({ length: count }, () =>
+          rnd() < 0.01 ? NaN : rnd() < 0.5 ? Math.floor(rnd() * 9) * 1e-3 : (rnd() - 0.3) * 0.5,
+        )
+      const unitZ = heights(n)
+      const unitPZ = heights(g.unitPX!.length)
+      for (const geom of [
+        { ...g, unitZ, unitPZ },
+        { ...g, unitZ },
+        { ...g, unitPZ },
+        { ...withoutPaths(withHidden(g, 47 + n)), unitZ },
+      ]) {
+        const a = tsKernels.createLod(geom)
+        const b = wasm.createLod(geom)
+        for (const zoom of [0, 4.5, 11]) {
+          for (const heightZoom of [undefined, zoom, zoom + 4, zoom - 3]) {
+            const want = a.level(zoom, 2, heightZoom)
+            expect(want.heightZoom).toBe(heightZoom)
+            expect(b.level(zoom, 2, heightZoom)).toEqual(want)
+          }
+        }
+        b.dispose()
+      }
+    })
+  }
+
   it('deduplicates on the 50 000-node scene (the test data is not trivial)', () => {
     const g = makeGeometry(50_000, 99)
     const level = tsKernels.createLod(g).level(5)

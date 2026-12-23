@@ -7,7 +7,14 @@ import {
   simplifyPathsTs,
   tsKernels,
 } from '../src/kernels/ts'
-import { MAX_EDGE_CELLS, NO_CLUSTER, type GridData, type GridWindow, type LodGeometry } from '../src/kernels/types'
+import {
+  lodFits,
+  MAX_EDGE_CELLS,
+  NO_CLUSTER,
+  type GridData,
+  type GridWindow,
+  type LodGeometry,
+} from '../src/kernels/types'
 
 /** Small seeded PRNG (mulberry32): uniform in [0, 1). */
 function mulberry32(seed: number): () => number {
@@ -183,6 +190,55 @@ describe('computeLodLevelTs', () => {
     const level = computeLodLevelTs(g, 3)
     expect(Array.from(level.nodes)).toEqual([0, 1, 2])
     expect(Array.from(level.segEdge)).toEqual([0, 1, 3])
+  })
+})
+
+describe('computeLodLevelTs with heights', () => {
+  it('ignores them without a heightZoom, and stacks layers of cells with one', () => {
+    const edges = [
+      { from: 0, to: 1 },
+      { from: 0, to: 2 },
+      { from: 1, to: 2 },
+      { from: 3, to: 0 },
+    ]
+    const g = geometry([1, 1, 1, 1], [1, 1, 1, 1], null, edges, { unitZ: Float64Array.of(0, 1, 5, -1) })
+    expect(Array.from(computeLodLevelTs(g, 0).nodes)).toEqual([0])
+    expect(Array.from(computeLodLevelTs(g, 0).segEdge)).toEqual([])
+    // Layers 2 units tall: 0 and 1 together, 5 and -1 apart. A vertical edge survives.
+    const level = computeLodLevelTs(g, 0, 2, 0)
+    expect(Array.from(level.nodes)).toEqual([0, 2, 3])
+    expect(Array.from(level.segEdge)).toEqual([1, 3])
+    // One unit of height is 1/8 pixel: all in the layer of the ground, but for the one below.
+    expect(Array.from(computeLodLevelTs(g, 0, 2, -3).nodes)).toEqual([0, 3])
+  })
+
+  it('never mistakes a layer for another row or column', () => {
+    // The last cell of the world, and the first one a layer up.
+    const g = geometry([255.9, 0.1], [255.9, 0.1], null, [], { unitZ: Float64Array.of(0, 2) })
+    expect(computeLodLevelTs(g, 0, 2, 0).nodes).toHaveLength(2)
+  })
+
+  it('keeps the climb of a routed edge', () => {
+    const extra: Partial<LodGeometry> = {
+      edgePathStart: Uint32Array.of(0),
+      edgePathEnd: Uint32Array.of(4),
+      unitPX: Float64Array.of(1, 1, 1, 1),
+      unitPY: Float64Array.of(1, 1, 1, 1),
+      unitPZ: Float64Array.of(0, 1, 2, 5),
+    }
+    const g = geometry([1, 1], [1, 1], null, [{ from: 0, to: 1 }], extra)
+    expect(computeLodLevelTs(g, 0).segEdge).toHaveLength(0)
+    const level = computeLodLevelTs(g, 0, 2, 0)
+    expect(Array.from(level.segP0)).toEqual([0, 2])
+    expect(Array.from(level.segP1)).toEqual([2, 3])
+  })
+
+  it('has no level where cell keys would lose precision', () => {
+    const world = [0, 0, 256, 256] as const
+    expect(lodFits(world, 15)).toBe(true)
+    expect(lodFits(world, 19)).toBe(false)
+    expect(lodFits(world, 15, 2, 0.01, 15)).toBe(true)
+    expect(lodFits(world, 15, 2, 1, 15)).toBe(false)
   })
 })
 

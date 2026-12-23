@@ -69,14 +69,15 @@ export interface UnitPositions {
 export interface GlRenderer {
   setGeometry(scene: Scene, units: UnitPositions, stacking: Stacking): void
   setStyles(scene: Scene, styles: SceneStyles): void
-  setLevel(zoom: number, subset: InstanceSubset | null): void
-  hasLevel(zoom: number): boolean
+  /** Store a level under a key of the caller's; null when it is not worth drawing. */
+  setLevel(key: string, subset: InstanceSubset | null): void
+  hasLevel(key: string): boolean
   dropLevels(): void
   setOverlay(subset: InstanceSubset): void
   readonly fullSize: number
   readonly lastDrawn: number
   /** Draw; `copies` are unit x offsets at which the scene is drawn again (world copies). */
-  draw(view: GlView, levelZoom?: number | null, copies?: readonly number[]): void
+  draw(view: GlView, level?: string | null, copies?: readonly number[]): void
   dispose(): void
   readonly lost: boolean
 }
@@ -692,7 +693,7 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
 
   let full: InstanceSet | null = null
   let overlay: InstanceSet | null = null
-  const levels = new Map<number, InstanceSet | null>()
+  const levels = new Map<string, InstanceSet | null>()
 
   // Arrowheads: rebuilt with the styles (which edges carry one depends on them).
   const arrowPos = gl.createBuffer()
@@ -863,19 +864,19 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       if (overlay) uploadStyleBytes(overlay)
       for (const set of levels.values()) if (set) uploadStyleBytes(set)
     },
-    setLevel(zoom, subset) {
-      deleteSet(levels.get(zoom) ?? null)
-      levels.set(zoom, subset && scene ? createSet(subset) : null)
+    setLevel(key, subset) {
+      deleteSet(levels.get(key) ?? null)
+      levels.set(key, subset && scene ? createSet(subset) : null)
     },
-    hasLevel(zoom) {
-      return levels.has(zoom)
+    hasLevel(key) {
+      return levels.has(key)
     },
     dropLevels,
     setOverlay(subset) {
       deleteSet(overlay)
       overlay = scene && (subset.nodes.length > 0 || subset.segEdge.length > 0) ? createSet(subset) : null
     },
-    draw(view, levelZoom, copies) {
+    draw(view, level, copies) {
       if (lost || !full) return
       const w = Math.round(view.width * view.dpr)
       const h = Math.round(view.height * view.dpr)
@@ -885,7 +886,7 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       gl.enable(gl.BLEND)
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
 
-      const base = (levelZoom != null ? levels.get(levelZoom) : null) ?? full
+      const base = (level != null ? levels.get(level) : null) ?? full
       lastDrawn = base.nodeCount + base.segCount + (overlay ? overlay.nodeCount + overlay.segCount : 0)
 
       const cos = Math.cos(view.rotation)

@@ -41,8 +41,8 @@ pub struct LodGeometry {
 
 #[wasm_bindgen]
 impl LodGeometry {
-    /// Empty path arrays mean no routed edges. `bx0, by0, bx1` are the left, top and right
-    /// of the bounds the cells are counted from.
+    /// Empty path arrays mean no routed edges, empty heights mean 0. `bx0, by0, bx1, by1` are
+    /// the left, top, right and bottom of the bounds the cells are counted from.
     #[wasm_bindgen(constructor)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -56,9 +56,12 @@ impl LodGeometry {
         path_end: Vec<u32>,
         unit_px: Vec<f64>,
         unit_py: Vec<f64>,
+        unit_z: Vec<f64>,
+        unit_pz: Vec<f64>,
         bx0: f64,
         by0: f64,
         bx1: f64,
+        by1: f64,
     ) -> LodGeometry {
         LodGeometry {
             inner: lod::Geometry::new(lod::GeometryInput {
@@ -72,15 +75,17 @@ impl LodGeometry {
                 path_end,
                 unit_px,
                 unit_py,
-                bounds: [bx0, by0, bx1],
+                unit_z,
+                unit_pz,
+                bounds: [bx0, by0, bx1, by1],
             }),
         }
     }
 
-    /// The level with cells `cell` units wide: `[nodes, seg_edge, seg_p0, seg_p1]`, the last
+    /// The level with cells `cell` units wide and, if `layer` is above 0, `layer` units tall: `[nodes, seg_edge, seg_p0, seg_p1]`, the last
     /// two as the bits of `i32`s.
-    pub fn level(&self, cell: f64) -> Arrays {
-        let l = self.inner.level(cell);
+    pub fn level(&self, cell: f64, layer: f64) -> Arrays {
+        let l = self.inner.level(cell, layer);
         let bits = |v: Vec<i32>| v.into_iter().map(|p| p as u32).collect();
         Arrays::new([l.nodes, l.seg_edge, bits(l.seg_p0), bits(l.seg_p1)], [])
     }
