@@ -73,7 +73,13 @@ export interface GlRenderer {
   hasLevel(zoom: number): boolean
   dropLevels(): void
   setOverlay(subset: InstanceSubset): void
+  /** Instances in the full scene, uploaded or not. */
   readonly fullSize: number
+  /** Whether the full scene is on the GPU. `setGeometry` leaves it out: a level of detail
+   *  can make the first frame without it. */
+  readonly hasFull: boolean
+  /** Put the full scene on the GPU; `draw` does it when it needs it. */
+  uploadFull(): void
   readonly lastDrawn: number
   /** Draw; `copies` are unit x offsets at which the scene is drawn again (world copies). */
   draw(view: GlView, levelZoom?: number | null, copies?: readonly number[]): void
@@ -342,6 +348,16 @@ interface InstanceSet {
   edgeVao: WebGLVertexArrayObject
 }
 
+/** Edge segments in the full scene: one per straight edge, one per step of a routed one. */
+function segmentCount(sc: Scene): number {
+  const starts = sc.edgePathStart
+  const ends = sc.edgePathEnd
+  if (!starts || !ends) return sc.edgeCount
+  let segs = 0
+  for (let e = 0; e < sc.edgeCount; e++) segs += Math.max(1, ends[e] - starts[e] - 1)
+  return segs
+}
+
 /** The full scene's instances: every node, one segment per straight edge and one per
  *  polyline segment of a routed edge, in drawing order. */
 export function fullSubset(sc: Scene, stacking?: Stacking): InstanceSubset {
@@ -349,8 +365,7 @@ export function fullSubset(sc: Scene, stacking?: Stacking): InstanceSubset {
   const starts = sc.edgePathStart
   const ends = sc.edgePathEnd
   const routed = (e: number) => starts !== undefined && ends !== undefined && ends[e] - starts[e] >= 2
-  let segs = 0
-  for (let e = 0; e < sc.edgeCount; e++) segs += routed(e) ? ends![e] - starts![e] - 1 : 1
+  const segs = segmentCount(sc)
   const segEdge = new Uint32Array(segs)
   const segP0 = new Int32Array(segs)
   const segP1 = new Int32Array(segs)
@@ -459,6 +474,8 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
   let unitZ: Float64Array | null = null
   let unitPZ: Float64Array | null = null
   let edgeOrder: Uint32Array | null = null
+  let order: Stacking | undefined
+  let fullSize = 0
 
   function uploadStyleBytes(set: InstanceSet) {
     const sc = scene!
@@ -794,6 +811,10 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
 
   let lastDrawn = 0
 
+  const uploadFull = () => {
+    if (!full && scene) full = createSet(fullSubset(scene, order))
+  }
+
   const dropLevels = () => {
     for (const set of levels.values()) deleteSet(set)
     levels.clear()
@@ -815,8 +836,12 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       return lost || gl.isContextLost()
     },
     get fullSize() {
-      return full ? full.nodeCount + full.segCount : 0
+      return fullSize
     },
+    get hasFull() {
+      return full !== null
+    },
+    uploadFull,
     get lastDrawn() {
       return lastDrawn
     },
@@ -828,13 +853,15 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       unitPX = units.px
       unitPY = units.py
       unitPZ = units.pz
+      order = stacking
       edgeOrder = stacking.edgeOrder
+      fullSize = sc.nodeCount + segmentCount(sc)
       deleteSet(full)
+      full = null
       deleteSet(overlay)
       overlay = null
       dropLevels()
       arrowCount = 0
-      full = createSet(fullSubset(sc, stacking))
     },
     setStyles(sc, styles) {
       nodeTable.fill.fill(0)
@@ -876,7 +903,10 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       overlay = scene && (subset.nodes.length > 0 || subset.segEdge.length > 0) ? createSet(subset) : null
     },
     draw(view, levelZoom, copies) {
-      if (lost || !full) return
+      if (lost || !scene) return
+      const level = levelZoom != null ? levels.get(levelZoom) : null
+      if (!level) uploadFull()
+      const base = (level ?? full)!
       const w = Math.round(view.width * view.dpr)
       const h = Math.round(view.height * view.dpr)
       gl.viewport(0, 0, w, h)
@@ -885,7 +915,6 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       gl.enable(gl.BLEND)
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
 
-      const base = (levelZoom != null ? levels.get(levelZoom) : null) ?? full
       lastDrawn = base.nodeCount + base.segCount + (overlay ? overlay.nodeCount + overlay.segCount : 0)
 
       const cos = Math.cos(view.rotation)

@@ -71,7 +71,8 @@ layer.restyle()
   outlined.
 - **Levels of detail.** On WebGL2 a filter change recomputes the levels of the current
   scene, because a hidden node must not represent its cell. Until the new level arrives the
-  full scene is drawn (with the filter applied), so there is no frame where hidden elements
+  full scene is drawn (with the filter applied; if it is not on the GPU yet, the level is
+  computed first), so there is no frame where hidden elements
   show. For a filter that changes on every keystroke over a very large scene, debounce it.
 - **Clustering.** `createClusterIndex` reads the scene's own style bytes, not the layer's
   filter. To cluster only visible nodes, give it a copy of the scene whose `nodeStyle` has

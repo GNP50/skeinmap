@@ -436,8 +436,9 @@ Leaflet.glify 83.8 KB, deck.gl 214.2 KB, MapLibre 426.2 KB.
 What this run says, without a GPU: skeinmap picks fastest and keeps the smallest heap and
 bundle; its Canvas 2D backend animates fastest of all. Among the WebGL libraries MapLibre
 animates clearly fastest, and Leaflet.glify reaches the first frame first; at 1M skeinmap's
-WebGL2 first frame is the slowest, because it draws the full scene before its level-of-detail
-levels exist. Methodology, repetitions and caveats are in the
+WebGL2 first frame is the slowest, because that version drew the full scene before its
+level-of-detail levels existed (it now starts from a level; the table has not been measured
+again). Methodology, repetitions and caveats are in the
 [benchmark README](bench/compare/README.md).
 
 ## Known limitations
