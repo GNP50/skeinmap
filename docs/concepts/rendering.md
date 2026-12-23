@@ -86,8 +86,14 @@ The result is visually indistinguishable from the full scene at that zoom. Detai
   precision in a double (`lodFits`).
 - Elements restyled after their level was computed are drawn on top of it, so a selection
   cannot be binned away (see [Styles](./styles.md#restyle-setscene-redraw)).
-- Levels are binned on the ground. Through a camera, once the scene's range of elevations spans a
-  pixel or more, elements of one cell can come apart, so the full scene is drawn instead.
+- Through a [camera](./adapters.md#pitched-views), the level is the one for the largest scale on
+  screen: that of the scene's highest point at the bottom edge. It gets finer as the pitch and the
+  heights grow, up to the full scene when the scene reaches the camera.
+- Once the scene's range of elevations spans a pixel or more there, cells are boxes, 2 px tall as
+  well, so nodes above one another and edges that climb stay. These levels are separate from
+  those of the flat view, and are computed again when `elevationScale` crosses a power of two.
+  They reduce a scene well when elevation varies smoothly (terrain) or takes few values (storeys),
+  and little when neighbouring nodes have unrelated elevations.
 - `lod: false` turns it off.
 
 Binning is one of the [kernels](./wasm.md): WebAssembly when loaded, TypeScript otherwise.

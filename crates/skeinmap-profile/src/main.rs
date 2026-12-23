@@ -155,7 +155,9 @@ fn lod_geometry(s: &Scene) -> lod::Geometry {
         path_end: s.path_end.clone(),
         unit_px: s.unit_px.clone(),
         unit_py: s.unit_py.clone(),
-        bounds: [0.0, 0.0, 256.0],
+        unit_z: Vec::new(),
+        unit_pz: Vec::new(),
+        bounds: [0.0, 0.0, 256.0, 256.0],
     })
 }
 
@@ -193,7 +195,7 @@ fn root_lod_setup(s: &Scene) -> lod::Geometry {
 #[spanscope::trace(root)]
 fn root_lod_level(g: &lod::Geometry, zoom: f64) -> lod::Level {
     spanscope::attribute!("zoom", zoom);
-    g.level(2.0 / pow2(zoom))
+    g.level(2.0 / pow2(zoom), 0.0)
 }
 
 #[spanscope::trace(root)]
@@ -336,7 +338,7 @@ fn digest(n: usize) -> Result<(), Box<dyn Error>> {
     let g = lod_geometry(&s);
     for z in zooms {
         for cell in [2.0, 7.0] {
-            let l = g.level(cell / pow2(z));
+            let l = g.level(cell / pow2(z), 0.0);
             h.u32s(&l.nodes);
             h.u32s(&l.seg_edge);
             h.i32s(&l.seg_p0);

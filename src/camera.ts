@@ -78,6 +78,22 @@ export function clipSegment(cam: Camera, a: ViewPoint, b: ViewPoint): [number, n
   return [...cut(a, b), ...cut(b, a)]
 }
 
+/**
+ * How many times larger than at the view's centre the scene can appear in it: at the bottom
+ * edge, `top` (units, heights already scaled) being its highest point. At least 1, and
+ * {@link NEAR} at most, once the scene reaches up to the camera.
+ */
+export function magnification(view: Viewport, top: number): number {
+  const c = view.camera
+  if (!c) return 1
+  const cosP = Math.cos(c.pitch)
+  // What is left of the camera's altitude above the highest point.
+  const room = 1 - ((top - (c.elevation ?? 0)) * view.k) / (c.distance * cosP)
+  if (!(cosP > 0 && room > 0)) return NEAR
+  const ground = 1 + ((view.height - anchorOf(view)[1]) * Math.tan(c.pitch)) / c.distance
+  return Math.min(NEAR, Math.max(1, ground / room))
+}
+
 /** How far from the centre the ground is visible, in units (Infinity past the horizon). */
 export function groundReach(view: Viewport): number {
   const flat = Math.hypot(view.width, view.height) / 2 / view.k

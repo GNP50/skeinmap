@@ -1,5 +1,5 @@
 import type { AdapterEvents, LayerElements, MapAdapter, Viewport } from './adapter'
-import { anchorOf, cameraOf, clipSegment, groundReach, type Camera, type ViewPoint } from './camera'
+import { anchorOf, cameraOf, clipSegment, groundReach, magnification, type Camera, type ViewPoint } from './camera'
 import { anchorOnLine } from './edge-labels'
 import { finite, gather, pathElevations, stackingOf, type Stacking } from './elevation'
 import { SceneGrid, segmentDistance2 } from './grid'
@@ -340,10 +340,11 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   let unitPX: Float64Array = new Float64Array(0)
   let unitPY: Float64Array = new Float64Array(0)
   let unitPAdopted = false
-  /** Heights in units, null without elevations; `unitZSpan` is highest minus lowest. */
+  /** Heights in units, null without elevations, and their range (the ground included). */
   let unitZ: Float64Array | null = null
   let unitPZ: Float64Array | null = null
-  let unitZSpan = 0
+  let unitZLow = 0
+  let unitZHigh = 0
   let stacking: Stacking = { nodeZ: null, edgeZ: null, nodeOrder: null, edgeOrder: null }
   let unitScene: Scene | null = null
   let unitBounds: [number, number, number, number] = [0, 0, MERCATOR_WORLD, MERCATOR_WORLD]
@@ -462,14 +463,17 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     }
     unitZ = toUnits(stacking.nodeZ, scene.nodeY)
     unitPZ = toUnits(pathZ, scene.pathY)
-    unitZSpan = hi - lo
+    unitZLow = lo
+    unitZHigh = hi
   }
 
   const zScaleOf = () => opts.elevationScale ?? 1
 
   /** The view's camera, or null when the picture would be the flat one anyway. */
   const cameraFor = (view: Viewport): Camera | null =>
-    view.camera && (view.camera.pitch !== 0 || unitZSpan * zScaleOf() !== 0) ? cameraOf(view, zScaleOf()) : null
+    view.camera && (view.camera.pitch !== 0 || (unitZHigh - unitZLow) * zScaleOf() !== 0)
+      ? cameraOf(view, zScaleOf())
+      : null
 
   /** Container pixels through the camera; NaN behind it. */
   const projectCamera = (view: Viewport, cam: Camera) => {
@@ -630,7 +634,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   }
 
   /** `floor(log2(k))`: the zoom whose levels of detail and simplification apply. */
-  const levelZoomOf = (view: Viewport) => Math.floor(Math.log2(view.k) + 1e-9)
+  const levelZoomOf = (k: number) => Math.floor(Math.log2(k) + 1e-9)
 
   /** Unit x offsets of the world copies in view (Mercator only, `worldCopies` on). */
   const copiesOf = (view: Viewport): number[] => {
@@ -677,7 +681,10 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   /** With elevations, levels are binned over the scene listed from the top down: the first
    *  element of a cell is kept, and that must be the one that shows. */
   let lodOrder: { nodes: Uint32Array; edges: Uint32Array } | null = null
-  const lodPending = new Set<number>()
+  /** Keys of the levels asked for (see {@link levelKey}). */
+  const lodPending = new Set<string>()
+  /** Zoom levels between a unit on the ground and a unit of height in the levels held. */
+  let lodHeightShift: number | null = null
   let lastLevel: number | null = null
   /** Moved or added since the levels were binned, so drawn on top of them. */
   const movedNodes = new Set<number>()
@@ -688,6 +695,9 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   /** Runs when it is time to bin the levels again after updates. */
   let lodTimer: ReturnType<typeof setTimeout> | undefined
   let lodStarted = -Infinity
+
+  /** Levels for a view that shows heights are kept apart from those binned on the ground. */
+  const levelKey = (zoom: number, heightZoom?: number) => `${zoom}/${heightZoom ?? ''}`
 
   const startLod = () => {
     forgetMoves()
@@ -717,6 +727,8 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       edgePathEnd: scene.pathX ? scene.edgePathEnd : undefined,
       unitPX: scene.pathX ? unitPX : undefined,
       unitPY: scene.pathX ? unitPY : undefined,
+      unitZ: unitZ ?? undefined,
+      unitPZ: unitPZ ?? undefined,
       bounds: unitBounds,
     }
     lodOrder = null
@@ -732,6 +744,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       const m = edges.length
       geometry.unitX = gather(new Float64Array(n), unitX, nodes)
       geometry.unitY = gather(new Float64Array(n), unitY, nodes)
+      geometry.unitZ = unitZ ? gather(new Float64Array(n), unitZ, nodes) : undefined
       geometry.nodeStyle = gather(new Uint8Array(n), scene.nodeStyle, nodes)
       geometry.edgeFrom = gather(new Uint32Array(m), rank, gather(new Uint32Array(m), scene.edgeFrom, edges))
       geometry.edgeTo = gather(new Uint32Array(m), rank, gather(new Uint32Array(m), scene.edgeTo, edges))
@@ -811,12 +824,14 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
 
   function onLodLevel(sceneId: number, level: LodLevel) {
     if (!gl || sceneId !== lodSceneId) return
+    // Not awaited any more: binned for another elevation scale.
+    if (!lodPending.delete(levelKey(level.zoom, level.heightZoom))) return
     addLevel(gl, level)
     scheduleRedraw()
   }
 
   const addLevel = (gl: GlRenderer, level: LodLevel) => {
-    lodPending.delete(level.zoom)
+    const key = levelKey(level.zoom, level.heightZoom)
     if (lodOrder) {
       const { nodes, edges } = lodOrder
       level = {
@@ -829,7 +844,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     }
     // A level that barely shrinks the scene is not worth a second copy on the GPU.
     const size = level.nodes.length + level.segEdge.length
-    gl.setLevel(level.zoom, size < gl.fullSize * LEVEL_WORTH ? level : null)
+    gl.setLevel(key, size < gl.fullSize * LEVEL_WORTH ? level : null)
   }
 
   let cancelFullUpload: (() => void) | null = null
@@ -1296,28 +1311,50 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
         gl.setIcons(styles, iconTiles)
         glIconsStale = false
       }
-      let levelZoom: number | null = null
+      let level: string | null = null
+      lastLevel = null
       const lo = lodOptions()
       const camera = cameraFor(view)
-      // Levels are binned on the ground. Heights that show (a pixel or more) can pull a
-      // cell's elements apart, so they need the full scene.
-      const spread = camera !== null && unitZSpan * Math.abs(zScaleOf()) * view.k >= 1
-      if (lod && lodStyles && lo && !spread) {
-        // A pitched view magnifies its foreground: one level finer.
-        const z = levelZoomOf(view) + (camera && view.camera!.pitch > 0 ? 1 : 0)
-        if (!gl.hasLevel(z) && !lodPending.has(z) && z <= (lo.maxZoom ?? 15) && lodFits(unitBounds, z)) {
+      if (lod && lodStyles && lo) {
+        const zScale = zScaleOf()
+        // A camera magnifies what is close to it: the level must hold there too.
+        const k = camera ? view.k * magnification(view, Math.max(unitZLow * zScale, unitZHigh * zScale)) : view.k
+        const z = levelZoomOf(k)
+        // Heights that show (a pixel or more) pull the elements of a spot on the ground apart:
+        // bin them by height too. By powers of two, so that a change of scale rarely re-bins.
+        const lifted = camera !== null && (unitZHigh - unitZLow) * Math.abs(zScale) * k >= 1
+        let heightZoom: number | undefined
+        if (lifted) {
+          const shift = Math.ceil(Math.log2(Math.abs(zScale)))
+          if (lodHeightShift !== null && lodHeightShift !== shift) {
+            gl.dropLevels()
+            lodPending.clear()
+          }
+          lodHeightShift = shift
+          heightZoom = z + shift
+        }
+        const key = levelKey(z, heightZoom)
+        const height = lifted ? Math.max(-unitZLow, unitZHigh) : 0
+        if (
+          !gl.hasLevel(key) &&
+          !lodPending.has(key) &&
+          z <= (lo.maxZoom ?? 15) &&
+          lodFits(unitBounds, z, undefined, height, heightZoom)
+        ) {
           // With no full scene on the GPU yet, the level comes first: the WebAssembly kernels
           // compute it in about the time it takes to upload the scene (TypeScript is slower).
-          const level = !gl.hasFull && kernels().name === 'wasm' ? lod.compute(z) : null
-          if (level) addLevel(gl, level)
+          const first = !gl.hasFull && kernels().name === 'wasm' ? lod.compute(z, heightZoom) : null
+          if (first) addLevel(gl, first)
           else {
-            lodPending.add(z)
-            lod.request(lodSceneId, z)
+            lodPending.add(key)
+            lod.request(lodSceneId, z, heightZoom)
           }
         }
-        if (gl.hasLevel(z)) levelZoom = z
+        if (gl.hasLevel(key)) {
+          level = key
+          lastLevel = z
+        }
       }
-      lastLevel = levelZoom
       const [anchorX, anchorY] = anchorOf(view)
       gl.draw(
         {
@@ -1334,7 +1371,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
           camera: camera && view.camera!,
           zScale: zScaleOf(),
         },
-        levelZoom,
+        level,
         copiesOf(view),
       )
       lastDrawn = gl.lastDrawn
@@ -1360,7 +1397,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
           projPY,
           edgeBox,
           // Simplification only knows the ground plan of a path.
-          pathKeep: camera && unitPZ ? null : pathKeepFor(levelZoomOf(view)),
+          pathKeep: camera && unitPZ ? null : pathKeepFor(levelZoomOf(view.k)),
           offX,
           offY,
           width: view.width,
@@ -1724,7 +1761,8 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       place([scene.nodeX, scene.nodeY], [unitX, unitY], [projX, projY], i)
       if (unitZ) {
         unitZ[i] = heightInUnits(stacking.nodeZ![i], scene.nodeY[i])
-        unitZSpan = Math.max(unitZSpan, Math.abs(unitZ[i]))
+        unitZLow = Math.min(unitZLow, unitZ[i])
+        unitZHigh = Math.max(unitZHigh, unitZ[i])
       }
     }
     if (scene.pathX && scene.pathY) {

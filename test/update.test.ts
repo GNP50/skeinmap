@@ -364,6 +364,28 @@ describe('updateScene', () => {
       }
     })
 
+    it('does so in a pitched view with elevations, where levels are binned by height', () => {
+      const scene = dense()
+      scene.nodeZ = Float64Array.from({ length: 4000 }, (_, i) => (i % 5) * 10)
+      const editor = new SceneEditor(scene)
+      const { layer, gl, state } = make(scene, opts)
+      state.view = { ...state.view, camera: { pitch: 0.8, distance: 900 } }
+      state.events!.view()
+      vi.runAllTimers()
+      expect(layer.stats.lodZoom).not.toBeNull()
+      const levels = vi.spyOn(tsKernels, 'createLod')
+      editor.moveNode(4, 600, 500)
+      layer.updateScene(editor.takeChanges())
+      const { nodes, edges } = picture(gl, state)
+      expect(layer.stats.lodZoom).not.toBeNull()
+      expect(levels).not.toHaveBeenCalled()
+      expect(nodes.some((r) => r[0] === 600 && r[1] === 500 && r[7] === 40)).toBe(true)
+      expect(edges.some((r) => r[0] === 600 && r[1] === 500 && r[11] === 40)).toBe(true)
+      vi.advanceTimersByTime(3000)
+      expect(levels).toHaveBeenCalledTimes(1)
+      expect(layer.stats.lodZoom).not.toBeNull()
+    })
+
     it('draws everything while much of the scene keeps changing', () => {
       const scene = dense()
       const { layer } = make(scene, opts)
