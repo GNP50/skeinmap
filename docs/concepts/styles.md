@@ -132,12 +132,13 @@ createGraphLayer(adapter, { scene, styles, scale: (view) => zoomScale(view.zoom,
 
 ## Restyle, setScene, redraw
 
-| Call                      | When                                                                       | What it does                                                            |
-| ------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `layer.restyle(styles?)`  | You wrote style bytes, or the table changed (theme)                        | Re-reads the table and the bytes. Geometry untouched                    |
-| `layer.setScene(scene)`   | Positions or elements changed                                              | Re-projects and rebuilds everything derived from geometry               |
-| `layer.redraw()`          | Something only the paint reads changed (scale function result, label text) | Repaints                                                                |
-| `layer.setOptions({...})` | Callbacks, labels on/off, hit radius, …                                    | Applies at once; `styles` or `lod` in the patch also restyle or rebuild |
+| Call                         | When                                                                                 | What it does                                                            |
+| ---------------------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| `layer.restyle(styles?)`     | You wrote style bytes, or the table changed (theme)                                  | Re-reads the table and the bytes. Geometry untouched                    |
+| `layer.updateScene(changes)` | Some elements moved, were added or removed ([Live updates](./scene.md#live-updates)) | Updates those elements and their edges                                  |
+| `layer.setScene(scene)`      | Most positions changed, or another scene                                             | Re-projects and rebuilds everything derived from geometry               |
+| `layer.redraw()`             | Something only the paint reads changed (scale function result, label text)           | Repaints                                                                |
+| `layer.setOptions({...})`    | Callbacks, labels on/off, hit radius, …                                              | Applies at once; `styles` or `lod` in the patch also restyle or rebuild |
 
 All of them are coalesced onto the next animation frame. View changes (pan, zoom, resize)
 repaint synchronously, in step with the map.

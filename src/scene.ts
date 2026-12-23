@@ -164,6 +164,26 @@ class Grow<T extends Float64Array | Uint32Array | Uint8Array> {
   }
 }
 
+/** An edge's polyline: flat `[x0, y0, x1, y1, …]`, or a list of `[x, y]` or `[x, y, z]` points. */
+export type EdgePath = ArrayLike<number> | readonly (readonly [number, number, number?])[]
+
+/**
+ * Visit the points of `path`; none when it has fewer than two. `z` is NaN in a path without
+ * elevations, and 0 for a point without one in a path that has some. Returns whether it has.
+ */
+export function pathPoints(path: EdgePath, visit: (x: number, y: number, z: number) => void): boolean {
+  if (typeof (path as ArrayLike<unknown>)[0] === 'number') {
+    const flat = path as ArrayLike<number>
+    if (flat.length >= 4) for (let k = 0; k + 1 < flat.length; k += 2) visit(flat[k], flat[k + 1], Number.NaN)
+    return false
+  }
+  const points = path as readonly (readonly [number, number, number?])[]
+  if (points.length < 2) return false
+  const hasZ = points.some((p) => p[2] !== undefined)
+  for (const [x, y, z] of points) visit(x, y, hasZ ? (z ?? 0) : Number.NaN)
+  return hasZ
+}
+
 /** Capacity hints for {@link SceneBuilder}; growing past them is fine, just slower. */
 export interface SceneBuilderOptions {
   nodes?: number
@@ -250,39 +270,18 @@ export class SceneBuilder {
    * the straight line. Points given as `[x, y, z]` carry an elevation ({@link Scene.pathZ});
    * in a path where only some do, the others are at 0.
    */
-  edge(
-    from: number,
-    to: number,
-    style = 0,
-    path?: ArrayLike<number> | readonly (readonly [number, number, number?])[] | null,
-  ): number {
+  edge(from: number, to: number, style = 0, path?: EdgePath | null): number {
     this.from.push(from)
     this.to.push(to)
     this.eStyle.push(style)
     this.pathStart.push(this.px.length)
-    if (path && path.length > 0) {
-      const first = (path as ArrayLike<unknown>)[0]
-      if (typeof first === 'number') {
-        const flat = path as ArrayLike<number>
-        if (flat.length >= 4) {
-          for (let k = 0; k + 1 < flat.length; k += 2) {
-            this.px.push(flat[k])
-            this.py.push(flat[k + 1])
-            this.pz.push(Number.NaN)
-          }
-        }
-      } else {
-        const pairs = path as readonly (readonly [number, number, number?])[]
-        if (pairs.length >= 2) {
-          const own = pairs.some((p) => p[2] !== undefined)
-          if (own) this.hasPathZ = true
-          for (const [px, py, pz] of pairs) {
-            this.px.push(px)
-            this.py.push(py)
-            this.pz.push(own ? (pz ?? 0) : Number.NaN)
-          }
-        }
-      }
+    if (path) {
+      const hasZ = pathPoints(path, (x, y, z) => {
+        this.px.push(x)
+        this.py.push(y)
+        this.pz.push(z)
+      })
+      if (hasZ) this.hasPathZ = true
     }
     this.pathEnd.push(this.px.length)
     return this.from.length - 1

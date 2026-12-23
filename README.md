@@ -273,6 +273,17 @@ const styles = { nodes: [{ radius: 4, fill: '#0e7490' }], edges: [{ color: '#647
 `arrow` is the arrowhead length in pixels at each edge's `to` end. See
 [Styles](docs/concepts/styles.md#per-element-colours-and-sizes).
 
+### Live updates and dragging
+
+```ts
+const editor = new SceneEditor(scene) // the object given to the layer
+editor.moveNode(12, 9.2, 45.5)
+editor.addEdge(12, editor.addNode(9.3, 45.4))
+layer.updateScene(editor.takeChanges()) // costs what changed, not the size of the scene
+```
+
+See [Live updates](docs/concepts/scene.md#live-updates), also for dragging nodes.
+
 ### Selection
 
 ```ts
@@ -455,9 +466,8 @@ levels exist. Methodology, repetitions and caveats are in the
   element in view.
 - **Picking and labels run on the CPU.** Picking uses a grid and label placement scans the nodes
   in view; there is no GPU picking or GPU label placement.
-- **Incremental updates re-upload the scene.** Adding or moving elements means `setScene`, which
-  re-projects and uploads the whole scene; only style bytes, per-element arrays and filters
-  have a cheap path.
+- **Some updates still reload the scene**: new heights or elements in a scene with elevations, and
+  changes to more than a quarter of it. See [Live updates](docs/concepts/scene.md#live-updates).
 - Nodes are discs and edges are round-capped lines, optionally dashed or with an arrowhead. No
   icons or variable-width (tapered) edges.
 

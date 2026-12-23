@@ -67,6 +67,8 @@ layer.restyle()
 - **setScene.** The filter stays active and is applied to the new scene. Masks are indexed
   like the scene they were made for, so set a new filter (or `null`) when the element
   indices change.
+- **updateScene.** The filter stays active, and the masks are read again for the changed elements.
+  Elements added past the end of a mask are visible.
 - **Hover.** A filter change clears the hover state; a hidden element cannot stay
   outlined.
 - **Levels of detail.** On WebGL2 a filter change recomputes the levels of the current

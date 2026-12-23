@@ -6,11 +6,12 @@ import { kernels, onKernelsChange } from './kernels/index'
 import { lodFits, type GridBuilder, type LodGeometry, type LodLevel, type Simplifier } from './kernels/types'
 import { placeLabels, type LabelCandidate } from './labels'
 import { createLodProvider, type LodProvider } from './lod/provider'
-import { MERCATOR_WORLD, mercatorUnitsPerMeter } from './projection'
+import { MERCATOR_WORLD, mercatorUnit, mercatorUnitsPerMeter } from './projection'
 import { baseRadius, baseWidth, drawCanvas2d, tracePath, type ClipEdge } from './render/canvas2d'
 import { createGlRenderer, type GlRenderer, type InstanceSubset } from './render/webgl'
 import { HIDDEN, emptyScene, isRouted, type Scene } from './scene'
 import type { SceneStyles } from './styles'
+import { Incidence, changedSet, growTo, sameArrays, type SceneChanges } from './update'
 
 /**
  * The layer: one scene, drawn on one canvas, with picking, hover, tooltips and labels.
@@ -143,6 +144,18 @@ export interface GraphLayer {
   /** Replace the scene (re-projects; style bytes and coordinates may also have been
    *  rewritten in place in the same object). The repaint is coalesced onto the next frame. */
   setScene(scene: Scene): void
+  /**
+   * Bring the layer in line with `scene` after some of its elements were rewritten in place,
+   * or added past its old counts: the cost is that of the elements given in `changes` (and
+   * the edges at them), not of the scene. Its arrays may have been replaced by longer ones.
+   * Remove an element by giving it the style {@link HIDDEN}. `SceneEditor` does all of
+   * this. Hover is kept, since indices keep their meaning.
+   *
+   * Some changes still reload everything, as {@link GraphLayer.setScene} does: a lower count,
+   * an optional array that appears or goes away, new heights or new elements in a scene with
+   * elevations, and more than a quarter of the scene at once.
+   */
+  updateScene(changes?: SceneChanges): void
   /** Re-read the style table and the style bytes, without touching geometry: the cheap
    *  path for a selection or a theme switch. Coalesced onto the next frame. */
   restyle(styles?: SceneStyles | (() => SceneStyles)): void
@@ -166,6 +179,12 @@ export interface GraphLayer {
 
 const DEFAULT_FONT = '11px system-ui, -apple-system, "Segoe UI", sans-serif'
 const LABEL_HEIGHT = 14
+/** Pointer queries look through this many changed elements before the grid is built again. */
+const MAX_LOOSE = 4096
+/** Levels of detail are binned again once the scene has not changed for this long (ms). */
+const LOD_QUIET = 1000
+/** The least time between two binnings that updates force. */
+const LOD_INTERVAL = 2000
 const EMPTY_SUBSET: InstanceSubset = {
   nodes: new Uint32Array(0),
   segEdge: new Uint32Array(0),
@@ -237,8 +256,11 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   let filteredNodes = new Uint8Array(0)
   let filteredEdges = new Uint8Array(0)
   let lodRebin = false
+  /** `restyle` brought or took away a per-element array since the last upload. */
+  let attributesChanged = false
   /** Bring the drawn scene's style bytes and per-element arrays in line with the source. */
   const syncView = () => {
+    attributesChanged ||= !sameArrays(scene, source)
     scene.nodeColor = source.nodeColor
     scene.nodeRadius = source.nodeRadius
     scene.edgeColor = source.edgeColor
@@ -252,23 +274,28 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     const m = source.edgeCount
     if (filteredNodes.length < n) filteredNodes = new Uint8Array(n)
     if (filteredEdges.length < m) filteredEdges = new Uint8Array(m)
-    const fn = filter.nodes
-    const fe = filter.edges
-    const dangling = filter.hideDanglingEdges !== false
-    for (let i = 0; i < n; i++) filteredNodes[i] = fn && fn[i] === 0 ? HIDDEN : source.nodeStyle[i]
-    for (let e = 0; e < m; e++) {
-      const hidden =
-        (fe && fe[e] === 0) ||
-        (dangling && (filteredNodes[source.edgeFrom[e]] === HIDDEN || filteredNodes[source.edgeTo[e]] === HIDDEN))
-      filteredEdges[e] = hidden ? HIDDEN : source.edgeStyle[e]
-    }
+    for (let i = 0; i < n; i++) filterNode(filter, i)
+    for (let e = 0; e < m; e++) filterEdge(filter, e)
     scene.nodeStyle = filteredNodes
     scene.edgeStyle = filteredEdges
+  }
+  const filterNode = (f: LayerFilter, i: number) => {
+    filteredNodes[i] = f.nodes?.[i] === 0 ? HIDDEN : source.nodeStyle[i]
+  }
+  const filterEdge = (f: LayerFilter, e: number) => {
+    const hidden =
+      f.edges?.[e] === 0 ||
+      (f.hideDanglingEdges !== false &&
+        (filteredNodes[source.edgeFrom[e]] === HIDDEN || filteredNodes[source.edgeTo[e]] === HIDDEN))
+    filteredEdges[e] = hidden ? HIDDEN : source.edgeStyle[e]
   }
   const resolveStyles = (): SceneStyles => (typeof opts.styles === 'function' ? opts.styles() : opts.styles)
   let styles = resolveStyles()
   let glGeometryStale = true
   let glStylesStale = true
+  /** Changed by `updateScene` since the last paint: what the GPU has to be told. */
+  const glNodes = new Set<number>()
+  const glEdges = new Set<number>()
   let destroyed = false
 
   // ── Positions ──────────────────────────────────────────────────────────────
@@ -298,6 +325,11 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   let grid: SceneGrid | null = null
   let gridBuilder: GridBuilder | null = null
   let gridBuilderScene: Scene | null = null
+  /** Changed since the grid was built: looked at by every pick, next to the grid's finds. */
+  const looseNodes = new Set<number>()
+  const looseEdges = new Set<number>()
+  /** Edges by node, made by the first `updateScene` that needs them. */
+  let incidence: Incidence | null = null
   let pathKeep: Uint8Array | null = null
   let pathKeepKey = ''
   /** Douglas–Peucker over this scene's polylines, held per scene (WASM copies the points once). */
@@ -373,17 +405,19 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     unitScene = scene
   }
 
+  const heightInUnits = (z: number, lat: number) =>
+    adapter.projection.kind === 'mercator' ? z * finite(mercatorUnitsPerMeter(lat)) : z
+
   const projectHeights = () => {
     const pathZ = pathElevations(scene)
     stacking = stackingOf(scene, pathZ)
-    const mercator = adapter.projection.kind === 'mercator'
     let lo = 0
     let hi = 0
     const toUnits = (zs: Float64Array | null, lat: Float64Array | undefined): Float64Array | null => {
       if (!zs || !lat) return null
       const out = new Float64Array(zs.length)
       for (let i = 0; i < zs.length; i++) {
-        const z = mercator ? zs[i] * finite(mercatorUnitsPerMeter(lat[i])) : zs[i]
+        const z = heightInUnits(zs[i], lat[i])
         out[i] = z
         if (z < lo) lo = z
         if (z > hi) hi = z
@@ -461,10 +495,14 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       return
     }
     if (!edgeBox || edgeBox.length < scene.edgeCount * 4) edgeBox = new Float64Array(scene.edgeCount * 4)
-    let x0 = 0,
-      y0 = 0,
-      x1 = 0,
-      y1 = 0
+    for (let e = 0; e < scene.edgeCount; e++) boxEdge(edgeBox, e)
+  }
+
+  const boxEdge = (out: Float64Array, e: number) => {
+    let x0 = Infinity,
+      y0 = Infinity,
+      x1 = -Infinity,
+      y1 = -Infinity
     const grow = (x: number, y: number) => {
       if (x < x0) x0 = x
       if (x > x1) x1 = x
@@ -476,24 +514,20 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       grow(seg[0], seg[1])
       grow(seg[2], seg[3])
     }
-    for (let e = 0; e < scene.edgeCount; e++) {
-      x0 = y0 = Infinity
-      x1 = y1 = -Infinity
-      if (isRouted(scene, e)) {
-        const s1 = scene.edgePathEnd![e]
-        for (let p = scene.edgePathStart![e]; p < s1; p++) {
-          grow(projPX[p], projPY[p])
-          if (clip && p + 1 < s1 && Number.isNaN(projPX[p] + projPX[p + 1])) growBy(clip(e, p))
-        }
-      } else if (clip && Number.isNaN(projX[scene.edgeFrom[e]] + projX[scene.edgeTo[e]])) {
-        growBy(clip(e, -1))
+    if (isRouted(scene, e)) {
+      const s1 = scene.edgePathEnd![e]
+      for (let p = scene.edgePathStart![e]; p < s1; p++) {
+        grow(projPX[p], projPY[p])
+        if (clip && p + 1 < s1 && Number.isNaN(projPX[p] + projPX[p + 1])) growBy(clip(e, p))
       }
-      // A straight edge in full view, or nothing to see: NaN, "use the two nodes".
-      edgeBox[e * 4] = x0 === Infinity && !isRouted(scene, e) ? Number.NaN : x0
-      edgeBox[e * 4 + 1] = y0
-      edgeBox[e * 4 + 2] = x1
-      edgeBox[e * 4 + 3] = y1
+    } else if (clip && Number.isNaN(projX[scene.edgeFrom[e]] + projX[scene.edgeTo[e]])) {
+      growBy(clip(e, -1))
     }
+    // A straight edge in full view, or nothing to see: NaN, "use the two nodes".
+    out[e * 4] = x0 === Infinity && !isRouted(scene, e) ? Number.NaN : x0
+    out[e * 4 + 1] = y0
+    out[e * 4 + 2] = x1
+    out[e * 4 + 3] = y1
   }
 
   /** Absolute pixels at the view's scale and rotation (CPU side: 2D, picking, labels);
@@ -609,11 +643,22 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   let lodOrder: { nodes: Uint32Array; edges: Uint32Array } | null = null
   const lodPending = new Set<number>()
   let lastLevel: number | null = null
+  /** Moved or added since the levels were binned, so drawn on top of them. */
+  const movedNodes = new Set<number>()
+  const movedEdges = new Set<number>()
+  /** Everything drawn on top: the above, and what was restyled. */
+  let overNodes = new Set<number>()
+  let overEdges = new Set<number>()
+  /** Runs when it is time to bin the levels again after updates. */
+  let lodTimer: ReturnType<typeof setTimeout> | undefined
+  let lodStarted = -Infinity
 
   const startLod = () => {
+    forgetMoves()
     if (!gl) return
     const lo = lodOptions()
     if (!lo) return
+    lodStarted = now()
     if (!lod) lod = createLodProvider(onLodLevel, lo.worker)
     lodSceneId++
     lodPending.clear()
@@ -662,7 +707,64 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     lod.setGeometry(lodSceneId, geometry)
   }
 
+  const forgetMoves = () => {
+    clearTimeout(lodTimer)
+    lodTimer = undefined
+    for (const set of [movedNodes, movedEdges, overNodes, overEdges]) set.clear()
+  }
+
+  const startLodLater = () => {
+    clearTimeout(lodTimer)
+    lodTimer = setTimeout(() => {
+      lodTimer = undefined
+      // With an upload due, the paint that does it sees to the levels.
+      if (glGeometryStale) return
+      startLod()
+      scheduleRedraw()
+    }, LOD_QUIET)
+  }
+
+  /** Draw the full scene until the updates stop: they change more than is worth binning. */
+  const pauseLod = () => {
+    forgetMoves()
+    lodSceneId++ // levels on their way are of no use
+    lodStyles = null
+    lodPending.clear()
+    gl?.dropLevels()
+    gl?.setOverlay(EMPTY_SUBSET)
+    startLodLater()
+  }
+
+  /** `nodes` and `edges` were updated on the GPU: keep the levels drawing them right. */
+  const updateLod = (nodes: Set<number>, edges: Set<number>) => {
+    const lo = lodOptions()
+    if (!gl || !lo) return
+    if (!lodStyles) {
+      // Paused, unless the scene has only now become large enough for levels.
+      if (lodTimer === undefined && gl.fullSize > (lo.minInstances ?? 50_000)) startLod()
+      return
+    }
+    const before = overNodes.size + overEdges.size
+    for (const i of nodes) {
+      movedNodes.add(i)
+      overNodes.add(i)
+    }
+    for (const e of edges) {
+      movedEdges.add(e)
+      overEdges.add(e)
+    }
+    const size = overNodes.size + overEdges.size
+    if (size > overlayLimit()) {
+      if (now() - lodStarted > LOD_INTERVAL) startLod()
+      else pauseLod()
+      return
+    }
+    if (size > before) uploadOverlay()
+    startLodLater()
+  }
+
   const stopLod = () => {
+    forgetMoves()
     lod?.dispose()
     lod = null
     lodStyles = null
@@ -694,22 +796,23 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
    *  can never be binned away. */
   const refreshOverlay = () => {
     if (!gl || !lodStyles) return
-    const nodes: number[] = []
-    const { nodeOrder, edgeOrder } = stacking
-    for (let k = 0; k < scene.nodeCount; k++) {
-      const i = nodeOrder ? nodeOrder[k] : k
-      if (scene.nodeStyle[i] !== lodStyles.node[i]) nodes.push(i)
-    }
-    const edges: number[] = []
-    for (let k = 0; k < scene.edgeCount; k++) {
-      const e = edgeOrder ? edgeOrder[k] : k
-      if (scene.edgeStyle[e] !== lodStyles.edge[e]) edges.push(e)
-    }
-    if (nodes.length + edges.length > (scene.nodeCount + scene.edgeCount) * 0.05) {
-      // A wholesale restyle: re-bin rather than drawing most of the scene twice.
-      startLod()
-      return
-    }
+    overNodes = new Set(movedNodes)
+    for (let i = 0; i < scene.nodeCount; i++) if (scene.nodeStyle[i] !== lodStyles.node[i]) overNodes.add(i)
+    overEdges = new Set(movedEdges)
+    for (let e = 0; e < scene.edgeCount; e++) if (scene.edgeStyle[e] !== lodStyles.edge[e]) overEdges.add(e)
+    // A wholesale restyle: re-bin rather than drawing most of the scene twice.
+    if (overNodes.size + overEdges.size > overlayLimit()) startLod()
+    else uploadOverlay()
+  }
+
+  const overlayLimit = () => (scene.nodeCount + scene.edgeCount) * 0.05
+
+  /** The members of `set`, lowest first. */
+  const inOrder = (set: Set<number>, order: Uint32Array | null): Uint32Array =>
+    order && set.size > 0 ? order.filter((i) => set.has(i)) : Uint32Array.from(set).sort()
+
+  const uploadOverlay = () => {
+    const edges = inOrder(overEdges, stacking.edgeOrder)
     const segEdge: number[] = []
     const segP0: number[] = []
     const segP1: number[] = []
@@ -726,8 +829,8 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
         segP1.push(-1)
       }
     }
-    gl.setOverlay({
-      nodes: Uint32Array.from(nodes),
+    gl?.setOverlay({
+      nodes: inOrder(overNodes, stacking.nodeOrder),
       segEdge: Uint32Array.from(segEdge),
       segP0: Int32Array.from(segP0),
       segP1: Int32Array.from(segP1),
@@ -909,11 +1012,15 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
 
   // ── Paint ──────────────────────────────────────────────────────────────────
   let frame = 0
+  /** The upload due is for an `updateScene`, and more may follow. */
+  let updating = false
   let frameMs = 0
   let lastDrawn = 0
 
   const fallBackTo2d = () => {
     stopLod()
+    glNodes.clear()
+    glEdges.clear()
     gl?.dispose()
     gl = null
     const next = makeCanvas('base')
@@ -964,18 +1071,28 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     drawOverlay(view)
 
     if (gl) {
+      projectUnits()
+      const units = { x: unitX, y: unitY, z: unitZ, px: unitPX, py: unitPY, pz: unitPZ }
+      if (!glGeometryStale && glNodes.size + glEdges.size > 0) {
+        if (!attributesChanged && gl.update(units, styles, glNodes, glEdges)) updateLod(glNodes, glEdges)
+        else glGeometryStale = updating = true
+      }
+      glNodes.clear()
+      glEdges.clear()
       if (glGeometryStale) {
-        projectUnits()
-        gl.setGeometry(scene, { x: unitX, y: unitY, z: unitZ, px: unitPX, py: unitPY, pz: unitPZ }, stacking)
+        gl.setGeometry(scene, units, stacking)
         glGeometryStale = false
         glStylesStale = true
         lodStyles = null
         const lo = lodOptions()
-        if (lo && gl.fullSize > (lo.minInstances ?? 50_000)) startLod()
-        else stopLod()
+        if (!lo || gl.fullSize <= (lo.minInstances ?? 50_000)) stopLod()
+        else if (updating) pauseLod()
+        else startLod()
+        updating = false
       }
       if (glStylesStale) {
         gl.setStyles(scene, styles)
+        attributesChanged = false
         glStylesStale = false
         // A filter change re-bins: a hidden element must not stand in for visible ones.
         if (lodStyles && lodRebin) startLod()
@@ -1093,6 +1210,8 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       win = { x0: x - view.width, y0: y - view.height, x1: x + view.width, y1: y + view.height }
     }
     grid = new SceneGrid(gridBuilder.build({ projX, projY, edgeBox }, win, 32))
+    looseNodes.clear()
+    looseEdges.clear()
     return grid
   }
 
@@ -1176,7 +1295,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       for (const s of styles.nodes) if (s) maxR = Math.max(maxR, s.radius * scale + 3)
       if (scene.nodeRadius) maxR = Math.max(maxR, maxOwnRadius() * scale + 3)
       const hit = bestHit(stacking.nodeZ)
-      gridFor(view, x, y, maxR).forNodesNear(x, y, maxR, (i) => {
+      const visit = (i: number) => {
         if (scene.nodeStyle[i] === HIDDEN) return
         const dx = projX[i] - x
         const dy = projY[i] - y
@@ -1184,7 +1303,9 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
         const r = Math.max(hitRadius, drawn + 3)
         const d2 = dx * dx + dy * dy
         if (d2 <= r * r) hit.add(i, d2, drawn)
-      })
+      }
+      gridFor(view, x, y, maxR).forNodesNear(x, y, maxR, visit)
+      looseNodes.forEach(visit)
       return hit.index
     })
 
@@ -1193,7 +1314,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       const scale = scaleOf(view)
       const hitRadius = opts.hitRadius ?? 8
       const hit = bestHit(stacking.edgeZ)
-      gridFor(view, x, y, hitRadius).forEdgesNear(x, y, hitRadius, (e) => {
+      const visit = (e: number) => {
         if (scene.edgeStyle[e] === HIDDEN) return
         let d2 = Infinity
         if (isRouted(scene, e)) {
@@ -1206,7 +1327,9 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
           }
         } else d2 = segmentDistance2(x, y, ...straightEdge(e, 0, 0))
         if (d2 < hitRadius * hitRadius) hit.add(e, d2, (baseWidth(scene, styles, e) * scale) / 2)
-      })
+      }
+      gridFor(view, x, y, hitRadius).forEdgesNear(x, y, hitRadius, visit)
+      looseEdges.forEach(visit)
       return hit.index
     })
 
@@ -1283,6 +1406,156 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     },
   }
 
+  // ── Scene changes ──────────────────────────────────────────────────────────
+  /** Take `next` as the scene, and everything made from the last one as out of date. */
+  const reload = (next: Scene) => {
+    source = next
+    scene = { ...next }
+    syncView()
+    maxOwnRadiusCache = null
+    // Re-project even for the same object: coordinates may have been rewritten in place.
+    unitScene = null
+    projScene = null
+    grid = null
+    gridBuilderScene = null
+    incidence = null
+    dropSimplifier()
+    pathKeepKey = ''
+    glGeometryStale = true
+    scheduleRedraw()
+  }
+
+  /** Bring everything made from the scene in line with `changes` alone. False, with nothing
+   *  done, when that would not be right or not be worth it. */
+  const patch = (changes: SceneChanges): boolean => {
+    const n0 = scene.nodeCount
+    const m0 = scene.edgeCount
+    const p0 = scene.pathX?.length ?? 0
+    const { nodeCount: n, edgeCount: m } = source
+    const pn = source.pathX?.length ?? 0
+    if (unitScene !== scene || n0 === 0 || n < n0 || m < m0 || pn < p0 || !sameArrays(scene, source)) return false
+    if (unitPAdopted && source.pathUnitX!.length < pn) return false
+    const limit = Math.max(1000, (n + m) / 4)
+    if (n - n0 + m - m0 > limit) return false
+    const nodes = changedSet(changes.nodes, n0, n, limit)
+    const edges = changedSet(changes.edges, m0, m, limit)
+    if (nodes.size + edges.size > limit) return false
+    const zs = source.nodeZ
+    if (zs || source.edgeZ || source.pathZ) {
+      // Other heights may be another drawing order.
+      if (n > n0 || edges.size > 0) return false
+      if (zs) for (const i of nodes) if (finite(zs[i]) !== stacking.nodeZ![i]) return false
+    }
+
+    Object.assign(scene, source)
+    if (incidence?.crowded) incidence = null
+    const known = incidence
+    if (nodes.size > 0) incidence ??= new Incidence(scene)
+    // Made just now, it has the changed edges already.
+    if (known) for (const e of edges) known.add(e)
+    const listed = [...edges]
+    // The new nodes' edges are new too, or listed.
+    for (const i of nodes) if (i < n0) incidence!.forEach(i, (e) => edges.add(e))
+
+    if (filter) {
+      filteredNodes = growTo(filteredNodes, n)
+      filteredEdges = growTo(filteredEdges, m)
+      for (const i of nodes) filterNode(filter, i)
+      for (const e of edges) filterEdge(filter, e)
+      scene.nodeStyle = filteredNodes
+      scene.edgeStyle = filteredEdges
+    }
+    if (maxOwnRadiusCache && scene.nodeRadius) {
+      let { value } = maxOwnRadiusCache
+      for (const i of nodes) value = Math.max(value, scene.nodeRadius[i])
+      maxOwnRadiusCache = { arr: scene.nodeRadius, value }
+    }
+
+    // Positions in units, and in pixels when those are up to date and do not hang on a camera.
+    const flat = projScene === scene && !projCamera
+    if (!flat) projScene = grid = null
+    const cos = Math.cos(projRot) * projK
+    const sin = Math.sin(projRot) * projK
+    const at = { x: 0, y: 0 }
+    const place = (
+      [xs, ys]: [Float64Array, Float64Array],
+      [ux, uy]: [Float64Array, Float64Array],
+      [px, py]: [Float64Array, Float64Array],
+      i: number,
+      projected = false,
+    ) => {
+      const proj = adapter.projection
+      if (projected) {
+        // Adopted from the scene.
+      } else if (proj.kind === 'mercator') mercatorUnit(xs[i], ys[i], ux, uy, i)
+      else {
+        if (proj.kind === 'identity') {
+          at.x = xs[i]
+          at.y = ys[i]
+        } else proj.project(xs[i], ys[i], at)
+        ux[i] = at.x
+        uy[i] = at.y
+        const [x0, y0, x1, y1] = unitBounds
+        if (at.x < x0 || at.y < y0 || at.x > x1 || at.y > y1) {
+          unitBounds = [Math.min(x0, at.x), Math.min(y0, at.y), Math.max(x1, at.x), Math.max(y1, at.y)]
+        }
+      }
+      if (!flat) return
+      px[i] = cos * ux[i] - sin * uy[i]
+      py[i] = sin * ux[i] + cos * uy[i]
+    }
+    unitX = growTo(unitX, n)
+    unitY = growTo(unitY, n)
+    if (flat) {
+      projX = growTo(projX, n)
+      projY = growTo(projY, n)
+      projPX = growTo(projPX, pn)
+      projPY = growTo(projPY, pn)
+    }
+    for (const i of nodes) {
+      place([scene.nodeX, scene.nodeY], [unitX, unitY], [projX, projY], i)
+      if (unitZ) {
+        unitZ[i] = heightInUnits(stacking.nodeZ![i], scene.nodeY[i])
+        unitZSpan = Math.max(unitZSpan, Math.abs(unitZ[i]))
+      }
+    }
+    if (scene.pathX && scene.pathY) {
+      if (unitPAdopted) {
+        unitPX = scene.pathUnitX!
+        unitPY = scene.pathUnitY!
+      } else {
+        unitPX = growTo(unitPX, pn)
+        unitPY = growTo(unitPY, pn)
+      }
+      const points = (from: number, to: number) => {
+        for (let p = from; p < to; p++) {
+          place([scene.pathX!, scene.pathY!], [unitPX, unitPY], [projPX, projPY], p, unitPAdopted)
+        }
+        // Until the next zoom simplifies them, all the points are drawn.
+        pathKeep?.fill(1, from, to)
+      }
+      points(p0, pn)
+      for (const e of listed) if (isRouted(scene, e)) points(scene.edgePathStart![e], scene.edgePathEnd![e])
+      if (listed.length > 0 || pn > p0) dropSimplifier()
+    }
+    if (flat && edgeBox) {
+      edgeBox = growTo(edgeBox, m * 4)
+      for (const e of edges) boxEdge(edgeBox, e)
+    }
+
+    if (listed.length > 0 || n > n0) gridBuilderScene = null
+    if (grid) {
+      for (const i of nodes) looseNodes.add(i)
+      for (const e of edges) looseEdges.add(e)
+      if (looseNodes.size + looseEdges.size > MAX_LOOSE) grid = null
+    }
+    if (gl && !glGeometryStale) {
+      for (const i of nodes) glNodes.add(i)
+      for (const e of edges) glEdges.add(e)
+    }
+    return true
+  }
+
   const detach = adapter.attach(elements, events)
 
   // When the WebAssembly kernels arrive (or a preference changes), rebuild what they make.
@@ -1316,22 +1589,21 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       }
     },
     setScene(next) {
-      source = next
-      scene = { ...next }
-      syncView()
-      maxOwnRadiusCache = null
+      updating = false
+      reload(next)
       // Indices of the old scene mean nothing in the new one.
       hoverNode = -1
       hoverEdge = -1
-      // Re-project even for the same object: coordinates may have been rewritten in place.
-      unitScene = null
-      projScene = null
-      grid = null
-      gridBuilderScene = null
-      dropSimplifier()
-      pathKeepKey = ''
-      glGeometryStale = true
       styles = resolveStyles()
+    },
+    updateScene(changes = {}) {
+      if (!patch(changes)) {
+        // An upload already due for a `setScene` stays that.
+        updating ||= !glGeometryStale
+        reload(source)
+      }
+      if (hoverNode >= scene.nodeCount || scene.nodeStyle[hoverNode] === HIDDEN) hoverNode = -1
+      if (hoverEdge >= scene.edgeCount || scene.edgeStyle[hoverEdge] === HIDDEN) hoverEdge = -1
       scheduleRedraw()
     },
     restyle(next) {

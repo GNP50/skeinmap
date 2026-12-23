@@ -1,6 +1,7 @@
 import { NEAR } from '../camera'
 import type { Stacking } from '../elevation'
 import { HIDDEN, isRouted, type Scene } from '../scene'
+import { growTo } from '../update'
 import { FALLBACK_EDGE_STYLE, FALLBACK_NODE_STYLE, MAX_STYLES, parseCssColor, type SceneStyles } from '../styles'
 
 /**
@@ -68,6 +69,12 @@ export interface UnitPositions {
 
 export interface GlRenderer {
   setGeometry(scene: Scene, units: UnitPositions, stacking: Stacking): void
+  /**
+   * Bring `nodes` and `edges` in line with the scene last given to `setGeometry`, whose arrays
+   * and counts may have changed since; elements past the old counts are appended. False when
+   * that takes a new `setGeometry` (an edge has other path points than before).
+   */
+  update(units: UnitPositions, styles: SceneStyles, nodes: Iterable<number>, edges: Iterable<number>): boolean
   setStyles(scene: Scene, styles: SceneStyles): void
   setLevel(zoom: number, subset: InstanceSubset | null): void
   hasLevel(zoom: number): boolean
@@ -325,9 +332,16 @@ function uniforms(gl: WebGL2RenderingContext, p: WebGLProgram, names: string[]):
 }
 
 interface InstanceSet {
+  /** Its arrays may be longer than the counts below. */
   subset: InstanceSubset
   nodeCount: number
   segCount: number
+  /** Instances the buffers have room for. */
+  nodeRoom: number
+  segRoom: number
+  /** First instance of an element, or -1. Made by the first update that asks. */
+  findNode: Finder | null
+  findSeg: Finder | null
   nodePos: WebGLBuffer
   nodeStyle: WebGLBuffer
   edgePos: WebGLBuffer
@@ -340,6 +354,49 @@ interface InstanceSet {
   edgeZ: WebGLBuffer
   nodeVao: WebGLVertexArrayObject
   edgeVao: WebGLVertexArrayObject
+}
+
+type Finder = (element: number) => number
+
+/** Finds the first position of an element in `list`: by halves when it is ascending, else
+ *  through a table. */
+function finder(list: Uint32Array, count: number, ascending: boolean): Finder {
+  if (ascending) {
+    return (element) => {
+      let lo = 0
+      let hi = count
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        if (list[mid] < element) lo = mid + 1
+        else hi = mid
+      }
+      return lo < count && list[lo] === element ? lo : -1
+    }
+  }
+  let size = 0
+  for (let k = 0; k < count; k++) size = Math.max(size, list[k] + 1)
+  const first = new Int32Array(size).fill(-1)
+  for (let k = count - 1; k >= 0; k--) first[list[k]] = k
+  return (element) => (element < size ? first[element] : -1)
+}
+
+/** Instances `[from, to)` of a set. */
+type Range = readonly [from: number, to: number]
+
+/**
+ * Ranges covering `slots`, of `count`: close ones are joined, since uploading a few
+ * instances that did not change costs less than another call. Null: upload everything.
+ */
+export function rangesOf(slots: number[], count: number): Range[] | null {
+  if (slots.length > count / 4) return null
+  const gap = 128 // instances written in about the time a call takes
+  const out: [number, number][] = []
+  for (const s of slots.sort((a, b) => a - b)) {
+    const last = out[out.length - 1]
+    if (last && s - last[1] < gap) last[1] = Math.max(last[1], s + 1)
+    else out.push([s, s + 1])
+  }
+  return out
 }
 
 /** The full scene's instances: every node, one segment per straight edge and one per
@@ -380,7 +437,8 @@ export function fullSubset(sc: Scene, stacking?: Stacking): InstanceSubset {
 }
 
 /** `0xRRGGBBAA` colours of `indices` as RGBA bytes (alpha 0 = "use the style"). */
-function gatherColors(colors: Uint32Array, indices: Uint32Array, n: number): Uint8Array {
+function gatherColors(colors: Uint32Array, indices: Uint32Array): Uint8Array {
+  const n = indices.length
   const out = new Uint8Array(n * 4)
   for (let k = 0; k < n; k++) {
     const c = colors[indices[k]]
@@ -392,9 +450,16 @@ function gatherColors(colors: Uint32Array, indices: Uint32Array, n: number): Uin
   return out
 }
 
-function gatherFloats(values: Float32Array, indices: Uint32Array, n: number): Float32Array {
+function gatherFloats(values: Float32Array | Float64Array, indices: Uint32Array): Float32Array {
+  const n = indices.length
   const out = new Float32Array(n)
   for (let k = 0; k < n; k++) out[k] = values[indices[k]]
+  return out
+}
+
+function gatherBytes(values: Uint8Array, indices: Uint32Array): Uint8Array {
+  const out = new Uint8Array(indices.length)
+  for (let k = 0; k < out.length; k++) out[k] = values[indices[k]]
   return out
 }
 
@@ -458,125 +523,114 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
   let unitPY: Float64Array = new Float64Array(0)
   let unitZ: Float64Array | null = null
   let unitPZ: Float64Array | null = null
+  let nodeOrder: Uint32Array | null = null
   let edgeOrder: Uint32Array | null = null
 
+  /**
+   * Fill `buf`, which has room for `room` instances, with the data of all of them (`range`
+   * null), or replace the data of a range. Buffers get spare room once something is added.
+   */
+  function put(buf: WebGLBuffer, data: ArrayBufferView, count: number, room: number, range: Range | null) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf)
+    if (!range && room <= count) {
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW)
+      return
+    }
+    const stride = data.byteLength / Math.max(1, count)
+    if (!range) gl.bufferData(gl.ARRAY_BUFFER, room * stride, gl.DYNAMIC_DRAW)
+    if (count > 0) gl.bufferSubData(gl.ARRAY_BUFFER, range ? range[0] * stride : 0, data)
+  }
+
+  /** Style bytes and per-element colours and sizes, of all nodes or a range. */
+  function uploadNodeStyles(set: InstanceSet, range: Range | null = null) {
+    const sc = scene!
+    const list = set.subset.nodes.subarray(...(range ?? [0, set.nodeCount]))
+    put(set.nodeStyle, gatherBytes(sc.nodeStyle, list), list.length, set.nodeRoom, range)
+    const colors = sc.nodeColor && gatherColors(sc.nodeColor, list)
+    attribute(set.nodeVao, 3, set.nodeColor, colors, list.length, set.nodeRoom, range)
+    const sizes = sc.nodeRadius && gatherFloats(sc.nodeRadius, list)
+    attribute(set.nodeVao, 4, set.nodeSize, sizes, list.length, set.nodeRoom, range)
+  }
+
+  /** The same for edge segments. */
+  function uploadSegStyles(set: InstanceSet, range: Range | null = null) {
+    const sc = scene!
+    const list = set.subset.segEdge.subarray(...(range ?? [0, set.segCount]))
+    put(set.edgeStyle, gatherBytes(sc.edgeStyle, list), list.length, set.segRoom, range)
+    const colors = sc.edgeColor && gatherColors(sc.edgeColor, list)
+    attribute(set.edgeVao, 4, set.edgeColor, colors, list.length, set.segRoom, range)
+    const widths = sc.edgeWidth && gatherFloats(sc.edgeWidth, list)
+    attribute(set.edgeVao, 5, set.edgeWidth, widths, list.length, set.segRoom, range)
+  }
+
   function uploadStyleBytes(set: InstanceSet) {
-    const sc = scene!
-    const sub = set.subset
-    const nb = new Uint8Array(set.nodeCount)
-    for (let k = 0; k < set.nodeCount; k++) nb[k] = sc.nodeStyle[sub.nodes[k]]
-    gl.bindBuffer(gl.ARRAY_BUFFER, set.nodeStyle)
-    gl.bufferData(gl.ARRAY_BUFFER, nb, gl.DYNAMIC_DRAW)
-    const eb = new Uint8Array(set.segCount)
-    for (let s = 0; s < set.segCount; s++) eb[s] = sc.edgeStyle[sub.segEdge[s]]
-    gl.bindBuffer(gl.ARRAY_BUFFER, set.edgeStyle)
-    gl.bufferData(gl.ARRAY_BUFFER, eb, gl.DYNAMIC_DRAW)
-    uploadAttributes(set)
+    uploadNodeStyles(set)
+    uploadSegStyles(set)
   }
 
-  /** Per-element colours and sizes, or the constant 0 ("use the style") when absent. */
-  function uploadAttributes(set: InstanceSet) {
-    const sc = scene!
-    const sub = set.subset
-    const bind = (
-      vao: WebGLVertexArrayObject,
-      loc: number,
-      buf: WebGLBuffer,
-      data: ArrayBufferView | null,
-      kind: 'color' | 'float',
-    ) => {
-      gl.bindVertexArray(vao)
-      if (!data) {
-        gl.disableVertexAttribArray(loc)
-      } else {
-        gl.bindBuffer(gl.ARRAY_BUFFER, buf)
-        gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW)
-        gl.enableVertexAttribArray(loc)
-        if (kind === 'color') gl.vertexAttribPointer(loc, 4, gl.UNSIGNED_BYTE, true, 0, 0)
-        else gl.vertexAttribPointer(loc, 1, gl.FLOAT, false, 0, 0)
-        gl.vertexAttribDivisor(loc, 1)
-      }
-      gl.bindVertexArray(null)
+  /** An optional attribute: colours as bytes or `float`s. Without data it stays at the
+   *  constant 0 ("use the style", or on the ground). */
+  function attribute(
+    vao: WebGLVertexArrayObject,
+    loc: number,
+    buf: WebGLBuffer,
+    data: Uint8Array | Float32Array | undefined,
+    count: number,
+    room: number,
+    range: Range | null,
+    size = 1,
+  ) {
+    if (data) put(buf, data, count, room, range)
+    if (range) return
+    gl.bindVertexArray(vao)
+    if (!data) gl.disableVertexAttribArray(loc)
+    else {
+      gl.enableVertexAttribArray(loc)
+      if (data instanceof Uint8Array) gl.vertexAttribPointer(loc, 4, gl.UNSIGNED_BYTE, true, 0, 0)
+      else gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0)
+      gl.vertexAttribDivisor(loc, 1)
     }
-    bind(
-      set.nodeVao,
-      3,
-      set.nodeColor,
-      sc.nodeColor ? gatherColors(sc.nodeColor, sub.nodes, set.nodeCount) : null,
-      'color',
-    )
-    bind(
-      set.nodeVao,
-      4,
-      set.nodeSize,
-      sc.nodeRadius ? gatherFloats(sc.nodeRadius, sub.nodes, set.nodeCount) : null,
-      'float',
-    )
-    bind(
-      set.edgeVao,
-      4,
-      set.edgeColor,
-      sc.edgeColor ? gatherColors(sc.edgeColor, sub.segEdge, set.segCount) : null,
-      'color',
-    )
-    bind(
-      set.edgeVao,
-      5,
-      set.edgeWidth,
-      sc.edgeWidth ? gatherFloats(sc.edgeWidth, sub.segEdge, set.segCount) : null,
-      'float',
-    )
+    gl.bindVertexArray(null)
   }
 
-  function uploadPositions(set: InstanceSet) {
-    const sc = scene!
-    const sub = set.subset
-    const n = sub.nodes.length
+  /** Positions, heights and styles of all nodes or a range. */
+  function uploadNodes(set: InstanceSet, range: Range | null = null) {
+    const list = set.subset.nodes.subarray(...(range ?? [0, set.nodeCount]))
+    const n = list.length
     const np = new Float32Array(n * 4)
-    for (let k = 0; k < n; k++) {
-      const i = sub.nodes[k]
-      splitInto(np, k * 4, unitX[i], unitY[i])
-    }
-    gl.bindBuffer(gl.ARRAY_BUFFER, set.nodePos)
-    gl.bufferData(gl.ARRAY_BUFFER, np, gl.STATIC_DRAW)
-    set.nodeCount = n
+    for (let k = 0; k < n; k++) splitInto(np, k * 4, unitX[list[k]], unitY[list[k]])
+    put(set.nodePos, np, n, set.nodeRoom, range)
+    attribute(set.nodeVao, 5, set.nodeZ, unitZ ? gatherFloats(unitZ, list) : undefined, n, set.nodeRoom, range)
+    uploadNodeStyles(set, range)
+  }
 
-    const segs = sub.segEdge.length
-    const ep = new Float32Array(segs * 8)
-    for (let s = 0; s < segs; s++) {
-      const p0 = sub.segP0[s]
+  /** The same for edge segments. */
+  function uploadSegs(set: InstanceSet, range: Range | null = null) {
+    const sc = scene!
+    const { segEdge, segP0, segP1 } = set.subset
+    const [from, to] = range ?? [0, set.segCount]
+    const n = to - from
+    const ep = new Float32Array(n * 8)
+    const zs = unitZ || unitPZ ? new Float32Array(n * 2) : undefined
+    for (let k = 0; k < n; k++) {
+      const s = from + k
+      const p0 = segP0[s]
+      const e = segEdge[s]
       if (p0 < 0) {
-        const e = sub.segEdge[s]
         const a = sc.edgeFrom[e]
         const b = sc.edgeTo[e]
-        splitInto(ep, s * 8, unitX[a], unitY[a])
-        splitInto(ep, s * 8 + 4, unitX[b], unitY[b])
+        splitInto(ep, k * 8, unitX[a], unitY[a])
+        splitInto(ep, k * 8 + 4, unitX[b], unitY[b])
       } else {
-        const p1 = sub.segP1[s]
-        splitInto(ep, s * 8, unitPX[p0], unitPY[p0])
-        splitInto(ep, s * 8 + 4, unitPX[p1], unitPY[p1])
+        const p1 = segP1[s]
+        splitInto(ep, k * 8, unitPX[p0], unitPY[p0])
+        splitInto(ep, k * 8 + 4, unitPX[p1], unitPY[p1])
       }
+      if (zs) heightsOf(zs, k * 2, e, p0, segP1[s])
     }
-    gl.bindBuffer(gl.ARRAY_BUFFER, set.edgePos)
-    gl.bufferData(gl.ARRAY_BUFFER, ep, gl.STATIC_DRAW)
-    set.segCount = segs
-    uploadHeights(set)
-    uploadStyleBytes(set)
-  }
-
-  /** Heights in units; without any the attributes stay at the constant 0. */
-  function uploadHeights(set: InstanceSet) {
-    const { nodes, segEdge, segP0, segP1 } = set.subset
-    if (unitZ) {
-      const z = new Float32Array(set.nodeCount)
-      for (let k = 0; k < z.length; k++) z[k] = unitZ[nodes[k]]
-      floatAttribute(set.nodeVao, set.nodeZ, 5, 1, z)
-    }
-    if (unitZ || unitPZ) {
-      const z = new Float32Array(set.segCount * 2)
-      for (let s = 0; s < set.segCount; s++) heightsOf(z, s * 2, segEdge[s], segP0[s], segP1[s])
-      floatAttribute(set.edgeVao, set.edgeZ, 6, 2, z)
-    }
+    put(set.edgePos, ep, n, set.segRoom, range)
+    attribute(set.edgeVao, 6, set.edgeZ, zs, n, set.segRoom, range, 2)
+    uploadSegStyles(set, range)
   }
 
   /** Heights of the ends of a segment: path points `p0`, `p1`, or edge `e`'s nodes when -1. */
@@ -590,20 +644,78 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     }
   }
 
-  function floatAttribute(
-    vao: WebGLVertexArrayObject,
-    buf: WebGLBuffer,
-    loc: number,
-    size: number,
-    data: Float32Array,
-  ) {
-    gl.bindVertexArray(vao)
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf)
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW)
-    gl.enableVertexAttribArray(loc)
-    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0)
-    gl.vertexAttribDivisor(loc, 1)
-    gl.bindVertexArray(null)
+  const upload = (set: InstanceSet, slots: number[], count: number, write: typeof uploadNodes) => {
+    const ranges = rangesOf(slots, count)
+    if (ranges) for (const range of ranges) write(set, range)
+    else write(set)
+  }
+
+  /** Upload again the instances of `nodes` and `edges` that `set` has. */
+  const refresh = (set: InstanceSet, nodes: Iterable<number>, edges: Iterable<number>) => {
+    const { subset, nodeCount, segCount } = set
+    set.findNode ??= finder(subset.nodes, nodeCount, !nodeOrder)
+    set.findSeg ??= finder(subset.segEdge, segCount, !edgeOrder)
+    const slots: number[] = []
+    for (const i of nodes) {
+      const s = set.findNode(i)
+      if (s >= 0) slots.push(s)
+    }
+    upload(set, slots, nodeCount, uploadNodes)
+    const segs: number[] = []
+    for (const e of edges) {
+      const first = set.findSeg(e)
+      if (first >= 0) for (let s = first; s < segCount && subset.segEdge[s] === e; s++) segs.push(s)
+    }
+    upload(set, segs, segCount, uploadSegs)
+  }
+
+  /** Whether edge `e` still has the segments `set`, a full one, holds for it. */
+  const sameSegs = (set: InstanceSet, e: number): boolean => {
+    const { segEdge, segP0 } = set.subset
+    const routed = isRouted(scene!, e)
+    const start = routed ? scene!.edgePathStart![e] : -1
+    const last = routed ? scene!.edgePathEnd![e] - start - 2 : 0
+    const s = set.findSeg!(e)
+    const end = s + last + 1
+    return segP0[s] === start && segEdge[s + last] === e && (end >= set.segCount || segEdge[end] !== e)
+  }
+
+  /** Add the scene's elements past those of `set`, a full one in index order. */
+  const append = (set: InstanceSet, edgesBefore: number) => {
+    const sc = scene!
+    const sub = set.subset
+    const n0 = set.nodeCount
+    if (sc.nodeCount > n0) {
+      const n = (set.nodeCount = sc.nodeCount)
+      sub.nodes = growTo(sub.nodes, n)
+      for (let i = n0; i < n; i++) sub.nodes[i] = i
+      set.findNode = null
+      const fits = n <= set.nodeRoom
+      if (!fits) set.nodeRoom = sub.nodes.length
+      uploadNodes(set, fits ? [n0, n] : null)
+    }
+    if (sc.edgeCount > edgesBefore) {
+      const s0 = set.segCount
+      let s = s0
+      for (let e = edgesBefore; e < sc.edgeCount; e++) {
+        const routed = isRouted(sc, e)
+        const start = routed ? sc.edgePathStart![e] : -1
+        const segs = routed ? sc.edgePathEnd![e] - start - 1 : 1
+        sub.segEdge = growTo(sub.segEdge, s + segs)
+        sub.segP0 = growTo(sub.segP0, s + segs)
+        sub.segP1 = growTo(sub.segP1, s + segs)
+        for (let k = 0; k < segs; k++, s++) {
+          sub.segEdge[s] = e
+          sub.segP0[s] = routed ? start + k : -1
+          sub.segP1[s] = routed ? start + k + 1 : -1
+        }
+      }
+      set.segCount = s
+      set.findSeg = null
+      const fits = s <= set.segRoom
+      if (!fits) set.segRoom = sub.segEdge.length
+      uploadSegs(set, fits ? [s0, s] : null)
+    }
   }
 
   const createSet = (subset: InstanceSubset): InstanceSet => {
@@ -652,8 +764,12 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
 
     const set: InstanceSet = {
       subset,
-      nodeCount: 0,
-      segCount: 0,
+      nodeCount: subset.nodes.length,
+      segCount: subset.segEdge.length,
+      nodeRoom: 0,
+      segRoom: 0,
+      findNode: null,
+      findSeg: null,
       nodePos,
       nodeStyle,
       edgePos,
@@ -667,7 +783,8 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       nodeVao,
       edgeVao,
     }
-    uploadPositions(set)
+    uploadNodes(set)
+    uploadSegs(set)
     return set
   }
 
@@ -717,30 +834,73 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
   gl.enableVertexAttribArray(3)
   gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_BYTE, 0, 0)
   gl.vertexAttribDivisor(3, 1)
-  gl.bindBuffer(gl.ARRAY_BUFFER, arrowColor)
-  gl.enableVertexAttribArray(4)
-  gl.vertexAttribPointer(4, 4, gl.UNSIGNED_BYTE, true, 0, 0)
-  gl.vertexAttribDivisor(4, 1)
   gl.bindBuffer(gl.ARRAY_BUFFER, arrowNodeR)
   gl.enableVertexAttribArray(5)
   gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 0, 0)
   gl.vertexAttribDivisor(5, 1)
   gl.bindVertexArray(null)
 
+  /** Edges with an arrowhead, in drawing order: one instance each. */
+  let arrowEdges = new Uint32Array(0)
+  let arrowRoom = 0
+  let findArrow: Finder | null = null
+
+  const hasArrow = (styles: SceneStyles, e: number): boolean => {
+    const si = scene!.edgeStyle[e]
+    return si !== HIDDEN && ((styles.edges[si] ?? FALLBACK_EDGE_STYLE).arrow ?? 0) > 0
+  }
+
   const rebuildArrows = (styles: SceneStyles) => {
     arrowCount = 0
+    findArrow = null
     const sc = scene
     if (!sc || !styles.edges.some((st) => st && (st.arrow ?? 0) > 0)) return
     const list: number[] = []
     for (let j = 0; j < sc.edgeCount; j++) {
       const e = edgeOrder ? edgeOrder[j] : j
-      const si = sc.edgeStyle[e]
-      if (si !== HIDDEN && ((styles.edges[si] ?? FALLBACK_EDGE_STYLE).arrow ?? 0) > 0) list.push(e)
+      if (hasArrow(styles, e)) list.push(e)
     }
+    arrowEdges = Uint32Array.from(list)
+    arrowCount = arrowRoom = list.length
+    uploadArrows(styles)
+  }
+
+  /** Bring the arrowheads of `edges` in line. One that lost its arrow keeps an instance, which
+   *  its style hides. */
+  const updateArrows = (styles: SceneStyles, edges: Iterable<number>) => {
+    if (!styles.edges.some((st) => st && (st.arrow ?? 0) > 0)) return
+    findArrow ??= finder(arrowEdges, arrowCount, !edgeOrder)
+    const slots: number[] = []
+    const added: number[] = []
+    for (const e of edges) {
+      const s = findArrow(e)
+      if (s >= 0) slots.push(s)
+      else if (hasArrow(styles, e)) added.push(e)
+    }
+    const ranges = rangesOf(slots, arrowCount)
+    if (ranges) for (const range of ranges) uploadArrows(styles, range)
+    else uploadArrows(styles)
+    if (added.length === 0) return
+    added.sort((a, b) => a - b)
+    if (edgeOrder || (arrowCount > 0 && added[0] < arrowEdges[arrowCount - 1])) {
+      rebuildArrows(styles)
+      return
+    }
+    const from = arrowCount
+    arrowCount += added.length
+    arrowEdges = growTo(arrowEdges, arrowCount)
+    arrowEdges.set(added, from)
+    findArrow = null
+    const fits = arrowCount <= arrowRoom
+    if (!fits) arrowRoom = arrowEdges.length
+    uploadArrows(styles, fits ? [from, arrowCount] : null)
+  }
+
+  const uploadArrows = (styles: SceneStyles, range: Range | null = null) => {
+    const sc = scene!
+    const list = arrowEdges.subarray(...(range ?? [0, arrowCount]))
     const n = list.length
     const pos = new Float32Array(n * 8)
-    const st = new Uint8Array(n)
-    const col = new Uint8Array(n * 4)
     const nr = new Float32Array(n)
     const zs = new Float32Array(n * 2)
     for (let k = 0; k < n; k++) {
@@ -757,26 +917,15 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
         splitInto(pos, k * 8 + 4, unitX[from], unitY[from])
         zs[k * 2 + 1] = unitZ ? unitZ[from] : 0
       }
-      st[k] = sc.edgeStyle[e]
-      const c = sc.edgeColor ? sc.edgeColor[e] : 0
-      col[k * 4] = c >>> 24
-      col[k * 4 + 1] = (c >>> 16) & 255
-      col[k * 4 + 2] = (c >>> 8) & 255
-      col[k * 4 + 3] = c & 255
       const own = sc.nodeRadius ? sc.nodeRadius[to] : 0
       nr[k] = own > 0 ? own : (styles.nodes[sc.nodeStyle[to]] ?? FALLBACK_NODE_STYLE).radius
     }
-    for (const [buf, data] of [
-      [arrowPos, pos],
-      [arrowStyle, st],
-      [arrowColor, col],
-      [arrowNodeR, nr],
-    ] as const) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, buf)
-      gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW)
-    }
-    floatAttribute(arrowVao, arrowZ, 6, 2, zs)
-    arrowCount = n
+    put(arrowPos, pos, n, arrowRoom, range)
+    put(arrowStyle, gatherBytes(sc.edgeStyle, list), n, arrowRoom, range)
+    put(arrowNodeR, nr, n, arrowRoom, range)
+    const colors = sc.edgeColor && gatherColors(sc.edgeColor, list)
+    attribute(arrowVao, 4, arrowColor, colors, n, arrowRoom, range)
+    attribute(arrowVao, 6, arrowZ, zs, n, arrowRoom, range, 2)
   }
   const arrowTable = new Float32Array(MAX_STYLES)
 
@@ -793,6 +942,17 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
   }
 
   let lastDrawn = 0
+  /** Edges of the scene the full set was made for. */
+  let fullEdges = 0
+
+  const setUnits = (units: UnitPositions) => {
+    unitX = units.x
+    unitY = units.y
+    unitZ = units.z
+    unitPX = units.px
+    unitPY = units.py
+    unitPZ = units.pz
+  }
 
   const dropLevels = () => {
     for (const set of levels.values()) deleteSet(set)
@@ -822,12 +982,8 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
     },
     setGeometry(sc, units, stacking) {
       scene = sc
-      unitX = units.x
-      unitY = units.y
-      unitZ = units.z
-      unitPX = units.px
-      unitPY = units.py
-      unitPZ = units.pz
+      setUnits(units)
+      nodeOrder = stacking.nodeOrder
       edgeOrder = stacking.edgeOrder
       deleteSet(full)
       deleteSet(overlay)
@@ -835,6 +991,18 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       dropLevels()
       arrowCount = 0
       full = createSet(fullSubset(sc, stacking))
+      fullEdges = sc.edgeCount
+    },
+    update(units, styles, nodes, edges) {
+      if (!full || !scene) return false
+      setUnits(units)
+      full.findSeg ??= finder(full.subset.segEdge, full.segCount, !edgeOrder)
+      for (const e of edges) if (e < fullEdges && !sameSegs(full, e)) return false
+      for (const set of [full, overlay, ...levels.values()]) if (set) refresh(set, nodes, edges)
+      append(full, fullEdges)
+      fullEdges = scene.edgeCount
+      updateArrows(styles, edges)
+      return true
     },
     setStyles(sc, styles) {
       nodeTable.fill.fill(0)

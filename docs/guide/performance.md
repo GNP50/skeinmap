@@ -45,6 +45,12 @@ has loaded, and can run in a worker. See [WebAssembly kernels](../concepts/wasm.
   [Computing levels in a worker](../concepts/rendering.md#computing-levels-in-a-worker).
 - **Restyle instead of rebuilding.** Write style bytes in place and call `restyle()`;
   reserve `setScene` for geometry changes.
+- **Update instead of reloading** when some elements move, come or go: `updateScene` costs what
+  changed (see [Live updates](../concepts/scene.md#live-updates)). With 1M nodes and 1M edges on
+  WebGL2, moving one node took 0.3 ms of main-thread time against about 200 ms with `setScene`, and
+  moving 1,000 took 13 ms. The first update builds an index of edges by node (about 40 ms) and the
+  first addition makes room in the buffers (about 200 ms). Canvas 2D saves the projection and the
+  picking index, but still redraws every element in view.
 - **Hide with a filter instead of rebuilding.** `setFilter` costs a pass over the style
   bytes; a new scene costs projection, GPU upload and levels. See [Filters](../concepts/filters.md).
 - **Per-element arrays are not free on the GPU.** Each of `nodeColor`, `nodeRadius`,

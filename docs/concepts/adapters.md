@@ -247,18 +247,19 @@ layer.setOptions({ worldCopies: false }) // toggle at any time
 `createPanZoomAdapter(element, options?)` is the adapter for a view without a map: drag
 to pan, wheel or pinch to zoom, and the keyboard.
 
-| Option               | Default              | Meaning                                                                                                     |
-| -------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `projection`         | `IDENTITY`           | `MERCATOR` for longitude/latitude without a basemap                                                         |
-| `center`, `k`        | `[0, 0]`, 1          | Initial view (units, pixels per unit)                                                                       |
-| `minK`, `maxK`       | 1e-6, 1e6            | Zoom limits                                                                                                 |
-| `wheelSpeed`         | 1.0015               | Zoom factor per pixel of wheel delta                                                                        |
-| `interactive`        | `true`               | `false` for a view driven only from code                                                                    |
-| `keyboard`           | `true`               | Arrow keys pan, `+` / `-` zoom, `0` calls `onReset`. The element is made focusable (`tabindex="0"`)         |
-| `keyboardPanStep`    | 80                   | Pixels per arrow-key press                                                                                  |
-| `onReset`            | —                    | Called for the `0` key; typically fit the scene                                                             |
-| `onBoxSelect`        | —                    | Shift-drag draws a box; called on release with its corners in container pixels. Without it, shift-drag pans |
-| `selectionClassName` | `skeinmap-selection` | Class of the box element                                                                                    |
+| Option               | Default              | Meaning                                                                                                                                            |
+| -------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `projection`         | `IDENTITY`           | `MERCATOR` for longitude/latitude without a basemap                                                                                                |
+| `center`, `k`        | `[0, 0]`, 1          | Initial view (units, pixels per unit)                                                                                                              |
+| `minK`, `maxK`       | 1e-6, 1e6            | Zoom limits                                                                                                                                        |
+| `wheelSpeed`         | 1.0015               | Zoom factor per pixel of wheel delta                                                                                                               |
+| `interactive`        | `true`               | `false` for a view driven only from code                                                                                                           |
+| `keyboard`           | `true`               | Arrow keys pan, `+` / `-` zoom, `0` calls `onReset`. The element is made focusable (`tabindex="0"`)                                                |
+| `keyboardPanStep`    | 80                   | Pixels per arrow-key press                                                                                                                         |
+| `onReset`            | —                    | Called for the `0` key; typically fit the scene                                                                                                    |
+| `onBoxSelect`        | —                    | Shift-drag draws a box; called on release with its corners in container pixels. Without it, shift-drag pans                                        |
+| `onDragStart`        | —                    | Called with the container pixel of a press; return `{ move, end? }` to take the drag over, for example to [drag a node](./scene.md#dragging-nodes) |
+| `selectionClassName` | `skeinmap-selection` | Class of the box element                                                                                                                           |
 
 ```ts
 let layer: GraphLayer
@@ -271,6 +272,7 @@ layer = createGraphLayer(adapter, { scene, styles })
 ```
 
 The adapter also has `setView(centerX, centerY, k?)`, `fitBounds(bounds, padding?)`,
+`unproject(x, y)` (container pixel to scene coordinates),
 `onViewChange(callback)` (after each repaint; handy for [clustering](./clustering.md)) and
 `dispose()`. See [Selection](./selection.md) for what to do with the box.
 

@@ -79,7 +79,7 @@ const scene = b.build()
 - `node(x, y, style?, z?)` and `edge(from, to, style?, path?)` return the new index.
 - Capacity hints only avoid reallocations; growing past them is fine.
 - `build()` copies the arrays to their exact length. The builder can keep growing and
-  build again, which is how an editor appends elements without starting over.
+  build again. To change a scene a layer already draws, see [Live updates](#live-updates).
 
 You can also fill the arrays yourself — decoded from a binary file, received from a worker,
 or computed in WebAssembly. `validateScene(scene)` checks the invariants (lengths, node
@@ -191,10 +191,88 @@ The Leaflet adapter uses `MERCATOR` for the default CRS and a custom projection 
 | You changed                                | Call                                         | Cost                                         |
 | ------------------------------------------ | -------------------------------------------- | -------------------------------------------- |
 | Style bytes (selection, filter, highlight) | `layer.restyle()`                            | Re-uploads one byte per element              |
-| Coordinates, in place in the same arrays   | `layer.setScene(scene)` with the same object | Re-projects                                  |
-| Elements added or removed                  | `layer.setScene(newScene)`                   | Re-projects, rebuilds GPU buffers and levels |
+| Some elements: moved, added or removed     | `layer.updateScene(changes)`                 | That of those elements and their edges       |
+| Most coordinates, in place                 | `layer.setScene(scene)` with the same object | Re-projects, rebuilds GPU buffers and levels |
+| Another scene                              | `layer.setScene(newScene)`                   | The same                                     |
 
 `setScene` always re-projects, even for the object that is already set, because
-coordinates may have been rewritten in place. Both calls are coalesced onto the next
+coordinates may have been rewritten in place. All these calls are coalesced onto the next
 animation frame, so a `setScene` and a `restyle` in the same tick paint once. Hover state
 is reset by `setScene`: indices of the old scene mean nothing in the new one.
+
+## Live updates
+
+For real-time data and dragging, `SceneEditor` changes a scene in place and `updateScene` tells
+the layer what changed:
+
+```ts
+import { SceneEditor } from 'skeinmap'
+
+const editor = new SceneEditor(scene) // the object given to the layer
+
+socket.onmessage = ({ data }) => {
+  const { node, lon, lat } = JSON.parse(data)
+  editor.moveNode(node, lon, lat)
+  layer.updateScene(editor.takeChanges())
+}
+```
+
+| Method                             | Effect                                                                   |
+| ---------------------------------- | ------------------------------------------------------------------------ |
+| `moveNode(i, x, y, z?)`            | Moves a node. Straight edges follow; a path is yours to change           |
+| `addNode(x, y, style?, z?)`        | Adds a node and returns its index                                        |
+| `addEdge(from, to, style?, path?)` | Adds an edge and returns its index                                       |
+| `setPath(e, path?)`                | Gives an edge another path, or a straight line. Cheapest at equal length |
+| `removeNode(i)`, `removeEdge(e)`   | Hides the element; a node takes its edges along                          |
+| `takeChanges()`                    | What changed since the last call, for `updateScene`                      |
+
+Indices never move, so your own data stays aligned and hover is kept. A removed element's index is
+given to one added later. The editor replaces the scene's arrays with longer ones as they fill up:
+read `scene.nodeX` when you need it instead of keeping it.
+
+Without the editor, write to the arrays yourself and list what you touched. Elements past the
+previous counts are found without being listed:
+
+```ts
+scene.nodeX[12] = 9.2
+scene.nodeStyle[40] = HIDDEN
+layer.updateScene({ nodes: [12, 40] })
+```
+
+Some changes still reload the whole scene, as `setScene` does:
+
+- more than a quarter of the elements at once (in scenes above a few thousand);
+- in a scene with [elevations](#elevation), anything but moving nodes at the same height;
+- an optional array that was absent and is now there, or the reverse;
+- a lower `nodeCount` or `edgeCount`.
+
+A changed path with another number of points only re-uploads the GPU buffers. So does running out of
+room for additions: the buffers then grow by half, so this gets rarer as the scene grows.
+
+Changed elements are drawn on top of the current
+[level of detail](./rendering.md#level-of-detail). Levels are computed again one second after the
+last update; when updates touch over 5% of the scene, the full scene is drawn until then.
+[Clusters](./clustering.md) are not updated: create a new index.
+
+### Dragging nodes
+
+The pan/zoom view lets you take a drag over from panning:
+
+```ts
+const adapter = createPanZoomAdapter(element, {
+  onDragStart(x, y) {
+    const hit = layer.pick(x, y)
+    if (hit?.kind !== 'node') return null // pan
+    return {
+      move(x, y) {
+        editor.moveNode(hit.index, ...adapter.unproject(x, y))
+        layer.updateScene(editor.takeChanges())
+      },
+    }
+  },
+})
+```
+
+On a map, use its own events: on `mousedown`, `layer.pick` the node and disable the map's drag
+(`map.dragging.disable()` in Leaflet, `map.dragPan.disable()` in MapLibre); on `mousemove`, move the
+node to the event's longitude and latitude; on `mouseup`, enable the drag again.
