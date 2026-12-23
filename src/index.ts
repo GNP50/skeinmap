@@ -22,6 +22,7 @@ export { HIDDEN, SceneBuilder, emptyScene, isRouted, rgba, sceneBounds, validate
 export type { Bounds, Scene, SceneBuilderOptions } from './scene'
 export { FALLBACK_EDGE_STYLE, FALLBACK_NODE_STYLE, MAX_STYLES, packColor, parseCssColor } from './styles'
 export type { EdgeStyle, NodeStyle, Rgba, SceneStyles } from './styles'
+export type { IconSource } from './icons'
 export {
   IDENTITY,
   MAX_MERCATOR_LAT,

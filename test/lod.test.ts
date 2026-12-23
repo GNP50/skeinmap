@@ -19,6 +19,9 @@ vi.mock('../src/render/webgl', async (original) => ({
     let full = 0
     return {
       lost: false,
+      hasFull: true,
+      uploadFull() {},
+      setIcons() {},
       lastDrawn: 0,
       get fullSize() {
         return full

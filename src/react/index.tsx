@@ -23,6 +23,8 @@ const CALLBACKS = [
   'edgeTooltip',
   'nodeLabel',
   'labelPriority',
+  'edgeLabel',
+  'edgeLabelPriority',
 ] as const satisfies readonly (keyof UseGraphLayerOptions)[]
 
 type CallbackKey = (typeof CALLBACKS)[number]

@@ -1,10 +1,13 @@
 import type { AdapterEvents, LayerElements, MapAdapter, Viewport } from './adapter'
 import { anchorOf, cameraOf, clipSegment, groundReach, magnification, type Camera, type ViewPoint } from './camera'
+import { anchorOnLine } from './edge-labels'
 import { finite, gather, pathElevations, stackingOf, type Stacking } from './elevation'
 import { SceneGrid, segmentDistance2 } from './grid'
+import { createIconTiles, iconScaleOf } from './icons'
 import { kernels, onKernelsChange } from './kernels/index'
 import { lodFits, type GridBuilder, type LodGeometry, type LodLevel, type Simplifier } from './kernels/types'
 import { placeLabels, type LabelCandidate } from './labels'
+import { LEVEL_WORTH } from './lod/estimate'
 import { createLodProvider, type LodProvider } from './lod/provider'
 import { MERCATOR_WORLD, mercatorUnitsPerMeter } from './projection'
 import { baseRadius, baseWidth, drawCanvas2d, tracePath, type ClipEdge } from './render/canvas2d'
@@ -88,13 +91,19 @@ export interface GraphLayerOptions {
   /** Higher wins a label collision; ≥ 2 is bold and stays a candidate in dense views;
    *  ≤ 0 is only named when the view is sparse. Default 1. */
   labelPriority?: (index: number) => number
+  /** Text drawn along an edge where it fits; null for none. */
+  edgeLabel?: (index: number) => string | null
+  /** As {@link GraphLayerOptions.labelPriority}, for edges; at equal priority nodes go
+   *  first. Default 1. */
+  edgeLabelPriority?: (index: number) => number
   /** Draw labels. Default true. */
   labels?: boolean
   /** CSS font for labels (the weight is prepended). Default `11px system-ui, sans-serif`. */
   labelFont?: string
-  /** Labels per frame at most. Default 220. */
+  /** Labels per frame at most, nodes and edges together. Default 220. */
   maxLabels?: number
-  /** Past this many nodes in view, only priority ≥ 2 nodes are label candidates. Default 3000. */
+  /** Past this many nodes in view, only priority ≥ 2 nodes are label candidates; the same
+   *  goes for edges. Default 3000. */
   maxLabelCandidates?: number
   overlayColors?: OverlayColors | (() => OverlayColors)
   /** Outline the element under the pointer and show a pointer cursor over what a click
@@ -166,6 +175,8 @@ export interface GraphLayer {
 
 const DEFAULT_FONT = '11px system-ui, -apple-system, "Segoe UI", sans-serif'
 const LABEL_HEIGHT = 14
+/** An edge shorter than this on screen (pixels) is not asked for its label. */
+const MIN_LABELLED_EDGE = 16
 const EMPTY_SUBSET: InstanceSubset = {
   nodes: new Uint32Array(0),
   segEdge: new Uint32Array(0),
@@ -179,6 +190,17 @@ const raf: (cb: () => void) => number =
     : (cb) => setTimeout(cb, 16) as unknown as number
 const caf: (id: number) => void =
   typeof cancelAnimationFrame === 'function' ? (id) => cancelAnimationFrame(id) : (id) => clearTimeout(id)
+/** Run `cb` once the browser has shown the current frame and has time to spare. */
+const whenIdle: (cb: () => void) => () => void =
+  typeof requestIdleCallback === 'function'
+    ? (cb) => {
+        const id = requestIdleCallback(cb, { timeout: 500 })
+        return () => cancelIdleCallback(id)
+      }
+    : (cb) => {
+        const id = setTimeout(cb, 50)
+        return () => clearTimeout(id)
+      }
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now())
 
 /**
@@ -267,6 +289,20 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   }
   const resolveStyles = (): SceneStyles => (typeof opts.styles === 'function' ? opts.styles() : opts.styles)
   let styles = resolveStyles()
+  const icons = createIconTiles(() => {
+    loadIcons()
+    scheduleRedraw()
+  })
+  let iconTiles = icons.get(styles)
+  let glIconsStale = true
+  const loadIcons = () => {
+    iconTiles = icons.get(styles)
+    glIconsStale = true
+  }
+  const loadStyles = () => {
+    styles = resolveStyles()
+    loadIcons()
+  }
   let glGeometryStale = true
   let glStylesStale = true
   let destroyed = false
@@ -686,9 +722,14 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
 
   function onLodLevel(sceneId: number, level: LodLevel) {
     if (!gl || sceneId !== lodSceneId) return
-    const key = levelKey(level.zoom, level.heightZoom)
     // Not awaited any more: binned for another elevation scale.
-    if (!lodPending.delete(key)) return
+    if (!lodPending.delete(levelKey(level.zoom, level.heightZoom))) return
+    addLevel(gl, level)
+    scheduleRedraw()
+  }
+
+  const addLevel = (gl: GlRenderer, level: LodLevel) => {
+    const key = levelKey(level.zoom, level.heightZoom)
     if (lodOrder) {
       const { nodes, edges } = lodOrder
       level = {
@@ -701,8 +742,19 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     }
     // A level that barely shrinks the scene is not worth a second copy on the GPU.
     const size = level.nodes.length + level.segEdge.length
-    gl.setLevel(key, size < gl.fullSize * 0.6 ? level : null)
-    scheduleRedraw()
+    gl.setLevel(key, size < gl.fullSize * LEVEL_WORTH ? level : null)
+  }
+
+  let cancelFullUpload: (() => void) | null = null
+  /** After a first frame drawn from a level of detail: upload the full scene, so that the
+   *  next zoom can draw it while its own level is computed. */
+  const scheduleFullUpload = () => {
+    cancelFullUpload?.()
+    cancelFullUpload = whenIdle(() => {
+      cancelFullUpload = null
+      // A new scene is about to be painted: its positions may already be in our arrays.
+      if (gl && !glGeometryStale) gl.uploadFull()
+    })
   }
 
   /** Elements restyled since the levels were binned are drawn on top, so a selection
@@ -762,10 +814,31 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
   /** Unit x offset of the world copy the hovered element was picked on. */
   let hoverCopy = 0
 
-  const drawLabels = (c: CanvasRenderingContext2D, view: Viewport, scale: number) => {
-    const label = opts.nodeLabel
-    if (!label || opts.labels === false) return
-    const maxLabels = opts.maxLabels ?? 220
+  /** Width of a label; `bold` as it is drawn from priority 2. Cached per string. */
+  const measureLabel = (c: CanvasRenderingContext2D, text: string, bold: boolean): number => {
+    const key = bold ? `b\u0000${text}` : text
+    let w = labelWidths.get(key)
+    if (w === undefined) {
+      const f = labelFontOf(bold)
+      if (measuredFont !== f) {
+        c.font = f
+        measuredFont = f
+      }
+      if (labelWidths.size > 20_000) labelWidths.clear()
+      w = c.measureText(text).width
+      labelWidths.set(key, w)
+    }
+    return w
+  }
+  let measuredFont = ''
+  const labelFontOf = (bold: boolean) => `${bold ? 700 : 500} ${opts.labelFont ?? DEFAULT_FONT}`
+
+  const nodeLabelCandidates = (
+    c: CanvasRenderingContext2D,
+    view: Viewport,
+    scale: number,
+    label: (index: number) => string | null,
+  ): LabelCandidate[] => {
     const maxCand = opts.maxLabelCandidates ?? 3000
     const prio = opts.labelPriority
     let cand: number[] = []
@@ -796,46 +869,156 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       cand = important
       candAt = importantAt
     }
-    const font = opts.labelFont ?? DEFAULT_FONT
-    const sparse = cand.length <= maxLabels
+    const sparse = cand.length <= (opts.maxLabels ?? 220)
     const list: LabelCandidate[] = []
-    let measuredFont = ''
     for (let ci = 0; ci < cand.length; ci++) {
       const i = cand[ci]
       const p = prio ? prio(i) : 1
       if (p <= 0 && !sparse) continue
       const text = label(i)
       if (!text) continue
-      const bold = p >= 2
-      const key = bold ? `b\u0000${text}` : text
-      let w = labelWidths.get(key)
-      if (w === undefined) {
-        const f = `${bold ? 700 : 500} ${font}`
-        if (measuredFont !== f) {
-          c.font = f
-          measuredFont = f
-        }
-        if (labelWidths.size > 20_000) labelWidths.clear()
-        w = c.measureText(text).width
-        labelWidths.set(key, w)
-      }
       list.push({
         id: i,
         x: candAt[ci * 2],
         baseline: candAt[ci * 2 + 1] - nodeRadius(i, scale) - 5,
-        width: w,
+        width: measureLabel(c, text, p >= 2),
         priority: p,
       })
     }
-    if (list.length === 0) return
     // Ties in priority go to the first: the label of the node on top.
     const nodeZ = stacking.nodeZ
     if (nodeZ) list.sort((a, b) => nodeZ[b.id] - nodeZ[a.id])
+    return list
+  }
+
+  /** Visible segments of edge `e` in container pixels, four numbers each. */
+  const edgeSegments = (e: number, offX: number, offY: number): number[] => {
+    if (!isRouted(scene, e)) {
+      const seg = straightEdge(e, offX, offY)
+      return Number.isNaN(seg[0] + seg[2]) ? [] : seg
+    }
+    const out: number[] = []
+    const last = scene.edgePathEnd![e] - 1
+    let from = scene.edgePathStart![e]
+    for (let p = from + 1; p <= last; p++) {
+      const ax = projPX[from] - offX
+      const ay = projPY[from] - offY
+      const bx = projPX[p] - offX
+      const by = projPY[p] - offY
+      if (clip && Number.isNaN(ax + bx)) {
+        const cut = clip(e, p - 1)
+        if (cut) out.push(...cut)
+      } else if (p < last && Math.abs(bx - ax) + Math.abs(by - ay) < 1) {
+        // Closer than a pixel to the last point kept.
+        continue
+      } else out.push(ax, ay, bx, by)
+      from = p
+    }
+    return out
+  }
+
+  /** As for nodes, with `nodeCount + e` as the id of edge `e`. */
+  const edgeLabelCandidates = (
+    c: CanvasRenderingContext2D,
+    view: Viewport,
+    scale: number,
+    label: (index: number) => string | null,
+  ): LabelCandidate[] => {
+    const maxCand = opts.maxLabelCandidates ?? 3000
+    const prio = opts.edgeLabelPriority
+    // Edges long enough in view, with the world copy they were found on.
+    let cand: number[] = []
+    let candCopy: number[] = []
+    const important: number[] = []
+    const importantCopy: number[] = []
+    for (const dx of copiesOf(view)) {
+      const v = copyView(view, dx)
+      projectAbs(v)
+      const [ox, oy] = offsetOf(v)
+      for (let e = 0; e < scene.edgeCount; e++) {
+        if (scene.edgeStyle[e] === HIDDEN) continue
+        // The box of the edge, from its two nodes unless `boxEdges` made one.
+        let x0: number, y0: number, x1: number, y1: number
+        if (edgeBox && !Number.isNaN(edgeBox[e * 4])) {
+          x0 = edgeBox[e * 4]
+          y0 = edgeBox[e * 4 + 1]
+          x1 = edgeBox[e * 4 + 2]
+          y1 = edgeBox[e * 4 + 3]
+        } else {
+          const a = scene.edgeFrom[e]
+          const b = scene.edgeTo[e]
+          x0 = Math.min(projX[a], projX[b])
+          y0 = Math.min(projY[a], projY[b])
+          x1 = Math.max(projX[a], projX[b])
+          y1 = Math.max(projY[a], projY[b])
+        }
+        if (!(x1 - x0 + y1 - y0 >= MIN_LABELLED_EDGE)) continue
+        if (!(x1 >= ox && y1 >= oy && x0 <= ox + view.width && y0 <= oy + view.height)) continue
+        if (cand.length <= maxCand) {
+          cand.push(e)
+          candCopy.push(dx)
+        }
+        if (prio && important.length < maxCand && prio(e) >= 2) {
+          important.push(e)
+          importantCopy.push(dx)
+        }
+      }
+    }
+    if (cand.length > maxCand) {
+      cand = important
+      candCopy = importantCopy
+    }
+    const sparse = cand.length <= (opts.maxLabels ?? 220)
+    const list: LabelCandidate[] = []
+    let copy = Number.NaN
+    let offX = 0
+    let offY = 0
+    for (let ci = 0; ci < cand.length; ci++) {
+      const e = cand[ci]
+      const p = prio ? prio(e) : 1
+      if (p <= 0 && !sparse) continue
+      const text = label(e)
+      if (!text) continue
+      if (candCopy[ci] !== copy) {
+        copy = candCopy[ci]
+        const v = copyView(view, copy)
+        projectAbs(v)
+        ;[offX, offY] = offsetOf(v)
+      }
+      const width = measureLabel(c, text, p >= 2)
+      // Clear of the discs at both ends.
+      const trimFrom = nodeRadius(scene.edgeFrom[e], scale) + 4
+      const trimTo = nodeRadius(scene.edgeTo[e], scale) + 4
+      const at = anchorOnLine(edgeSegments(e, offX, offY), view, width, trimFrom, trimTo)
+      if (!at) continue
+      const above = Math.max(0.5, baseWidth(scene, styles, e) * scale) / 2 + 4
+      list.push({
+        id: scene.nodeCount + e,
+        x: at.x + Math.sin(at.angle) * above,
+        baseline: at.y - Math.cos(at.angle) * above,
+        width,
+        priority: p,
+        angle: at.angle,
+      })
+    }
+    const edgeZ = stacking.edgeZ
+    if (edgeZ) list.sort((a, b) => edgeZ[b.id - scene.nodeCount] - edgeZ[a.id - scene.nodeCount])
+    return list
+  }
+
+  const drawLabels = (c: CanvasRenderingContext2D, view: Viewport, scale: number, dpr: number) => {
+    if (opts.labels === false) return
+    const { nodeLabel, edgeLabel } = opts
+    measuredFont = ''
+    const list = nodeLabel ? nodeLabelCandidates(c, view, scale, nodeLabel) : []
+    // After the nodes: they win ties in priority.
+    if (edgeLabel) for (const l of edgeLabelCandidates(c, view, scale, edgeLabel)) list.push(l)
+    if (list.length === 0) return
     const placed = placeLabels(list, {
       width: view.width,
       height: view.height,
       lineHeight: LABEL_HEIGHT,
-      maxLabels,
+      maxLabels: opts.maxLabels ?? 220,
       scratch: labelScratch,
     })
     const palette = colors()
@@ -847,14 +1030,23 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     c.fillStyle = palette.text
     let current = ''
     for (const l of placed) {
-      const f = `${l.priority >= 2 ? 700 : 500} ${font}`
+      const f = labelFontOf(l.priority >= 2)
       if (f !== current) {
         c.font = f
         current = f
       }
-      const text = label(l.id)!
-      c.strokeText(text, l.x, l.baseline)
-      c.fillText(text, l.x, l.baseline)
+      const text = l.id < scene.nodeCount ? nodeLabel!(l.id)! : edgeLabel!(l.id - scene.nodeCount)!
+      if (l.angle) {
+        const cos = Math.cos(l.angle) * dpr
+        const sin = Math.sin(l.angle) * dpr
+        c.setTransform(cos, sin, -sin, cos, l.x * dpr, l.baseline * dpr)
+        c.strokeText(text, 0, 0)
+        c.fillText(text, 0, 0)
+        c.setTransform(dpr, 0, 0, dpr, 0, 0)
+      } else {
+        c.strokeText(text, l.x, l.baseline)
+        c.fillText(text, l.x, l.baseline)
+      }
     }
   }
 
@@ -915,11 +1107,11 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     const dpr = elements.overlay.width / Math.max(1, view.width)
     octx.setTransform(dpr, 0, 0, dpr, 0, 0)
     octx.clearRect(0, 0, view.width, view.height)
-    const wantLabels = !!opts.nodeLabel && opts.labels !== false
+    const wantLabels = (!!opts.nodeLabel || !!opts.edgeLabel) && opts.labels !== false
     if (!wantLabels && hoverNode < 0 && hoverEdge < 0) return
     const scale = scaleOf(view)
     if (opts.hoverHighlight !== false) drawHover(octx, view, scale)
-    drawLabels(octx, view, scale)
+    drawLabels(octx, view, scale, dpr)
   }
 
   // ── Paint ──────────────────────────────────────────────────────────────────
@@ -997,6 +1189,10 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
         else if (lodStyles) refreshOverlay()
         lodRebin = false
       }
+      if (glIconsStale) {
+        gl.setIcons(styles, iconTiles)
+        glIconsStale = false
+      }
       let level: string | null = null
       lastLevel = null
       const lo = lodOptions()
@@ -1021,16 +1217,24 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
         }
         const key = levelKey(z, heightZoom)
         const height = lifted ? Math.max(-unitZLow, unitZHigh) : 0
-        if (gl.hasLevel(key)) {
-          level = key
-          lastLevel = z
-        } else if (
+        if (
+          !gl.hasLevel(key) &&
           !lodPending.has(key) &&
           z <= (lo.maxZoom ?? 15) &&
           lodFits(unitBounds, z, undefined, height, heightZoom)
         ) {
-          lodPending.add(key)
-          lod.request(lodSceneId, z, heightZoom)
+          // With no full scene on the GPU yet, the level comes first: the WebAssembly kernels
+          // compute it in about the time it takes to upload the scene (TypeScript is slower).
+          const first = !gl.hasFull && kernels().name === 'wasm' ? lod.compute(z, heightZoom) : null
+          if (first) addLevel(gl, first)
+          else {
+            lodPending.add(key)
+            lod.request(lodSceneId, z, heightZoom)
+          }
+        }
+        if (gl.hasLevel(key)) {
+          level = key
+          lastLevel = z
         }
       }
       const [anchorX, anchorY] = anchorOf(view)
@@ -1053,6 +1257,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
         copiesOf(view),
       )
       lastDrawn = gl.lastDrawn
+      if (!gl.hasFull) scheduleFullUpload()
     } else if (ctx) {
       projectUnits()
       const camera = cameraFor(view)
@@ -1086,6 +1291,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
           edgeOrder: stacking.edgeOrder,
           clip,
           keep: pass > 0,
+          icons: iconTiles,
           scratch: canvasScratch,
         })
       }
@@ -1208,8 +1414,11 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       const scale = scaleOf(view)
       const hitRadius = opts.hitRadius ?? 8
       let maxR = hitRadius
-      for (const s of styles.nodes) if (s) maxR = Math.max(maxR, s.radius * scale + 3)
-      if (scene.nodeRadius) maxR = Math.max(maxR, maxOwnRadius() * scale + 3)
+      const own = scene.nodeRadius ? maxOwnRadius() : 0
+      maxR = Math.max(maxR, own * scale + 3)
+      for (const s of styles.nodes) {
+        if (s) maxR = Math.max(maxR, Math.max(s.radius, own) * Math.max(1, iconScaleOf(s)) * scale + 3)
+      }
       const hit = bestHit(stacking.nodeZ)
       gridFor(view, x, y, maxR).forNodesNear(x, y, maxR, (i) => {
         if (scene.nodeStyle[i] === HIDDEN) return
@@ -1327,7 +1536,8 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
     grid = null
     dropSimplifier()
     pathKeepKey = ''
-    if (lod) startLod()
+    // Levels made by the other kernels are the same: keep them.
+    lod?.kernelsChanged()
     scheduleRedraw()
   })
 
@@ -1366,14 +1576,14 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       dropSimplifier()
       pathKeepKey = ''
       glGeometryStale = true
-      styles = resolveStyles()
+      loadStyles()
       scheduleRedraw()
     },
     restyle(next) {
       if (next) opts.styles = next
       syncView()
       maxOwnRadiusCache = null
-      styles = resolveStyles()
+      loadStyles()
       glStylesStale = true
       scheduleRedraw()
     },
@@ -1383,7 +1593,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       Object.assign(opts, next)
       if (next.tooltipClassName) tooltip.className = next.tooltipClassName
       if ('styles' in next) {
-        styles = resolveStyles()
+        loadStyles()
         glStylesStale = true
       }
       if (lodChanged) {
@@ -1423,6 +1633,7 @@ export function createGraphLayer(adapter: MapAdapter, initial: GraphLayerOptions
       destroyed = true
       if (frame) caf(frame)
       if (hoverFrame) caf(hoverFrame)
+      cancelFullUpload?.()
       offKernels()
       detach()
       adapter.cursorTarget.style.cursor = ''

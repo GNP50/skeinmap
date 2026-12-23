@@ -129,44 +129,44 @@
     }
   },
   "devDependencies": {
-    "@arethetypeswrong/cli": "^0.18.5",
-    "@changesets/cli": "^3.0.3",
+    "@arethetypeswrong/cli": "^0.18.6",
+    "@changesets/cli": "^3.2.0",
     "@eslint/js": "^10.0.1",
     "@size-limit/esbuild": "^14.3.0",
     "@size-limit/file": "^14.3.0",
-    "@types/leaflet": "^1.9.22",
-    "@types/node": "^26.6.6",
-    "@types/react": "^19.3.0",
+    "@types/leaflet": "^1.9.23",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "binaryen": "^132.0.0",
-    "eslint": "^10.15.0",
+    "eslint": "^10.17.0",
     "eslint-plugin-react-hooks": "^7.1.1",
-    "globals": "^17.14.0",
-    "jsdom": "^31.0.1",
+    "globals": "^17.15.0",
+    "jsdom": "^31.3.0",
     "leaflet": "^1.9.4",
-    "maplibre-gl": "^6.19.0",
-    "prettier": "^3.10.1",
+    "maplibre-gl": "^6.23.0",
+    "prettier": "^3.10.3",
     "publint": "^0.3.25",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "size-limit": "^14.3.0",
-    "tinybench": "^6.2.3",
+    "tinybench": "^6.2.5",
     "tsup": "^9.0.0",
     "typedoc": "^0.28.20",
     "typedoc-plugin-markdown": "^4.14.1",
     "typedoc-vitepress-theme": "^1.1.4",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.73.0",
-    "vite": "^8.3.8",
+    "typescript-eslint": "^8.76.0",
+    "vite": "^8.4.4",
     "vitepress": "^1.6.4",
-    "vitest": "^5.1.0"
+    "vitest": "^5.1.2"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/acme/skeinmap.git"
+    "url": "git+https://github.com/GNP50/skeinmap.git"
   },
-  "homepage": "https://github.com/acme/skeinmap#readme",
+  "homepage": "https://github.com/GNP50/skeinmap#readme",
   "bugs": {
-    "url": "https://github.com/acme/skeinmap/issues"
+    "url": "https://github.com/GNP50/skeinmap/issues"
   }
 }
