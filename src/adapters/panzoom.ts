@@ -1,5 +1,5 @@
 import type { AdapterEvents, LayerElements, MapAdapter, Viewport } from '../adapter'
-import { IDENTITY, MERCATOR, type Projection } from '../projection'
+import { IDENTITY, MERCATOR, mercatorInverse, type Projection } from '../projection'
 import type { Bounds } from '../scene'
 
 /**
@@ -9,6 +9,14 @@ import type { Bounds } from '../scene'
  *
  * @module
  */
+
+/** What follows a drag that {@link PanZoomOptions.onDragStart} took over. */
+export interface DragHandler {
+  /** The pointer moved to container pixel `(x, y)`. Not called for a press that stays put. */
+  move(x: number, y: number): void
+  /** The pointer was released, or the drag was cancelled. */
+  end?(): void
+}
 
 export interface PanZoomOptions {
   /** Projection of scene coordinates. Default identity (x/y are world units). */
@@ -35,6 +43,12 @@ export interface PanZoomOptions {
    * container pixels (pass them to `layer.queryBox`). Without it, shift-drag pans.
    */
   onBoxSelect?: (box: { x0: number; y0: number; x1: number; y1: number }) => void
+  /**
+   * A press at container pixel `(x, y)`: return a handler to take the drag over (to move
+   * the node under the pointer, say), nothing to let it pan. A press released without
+   * moving is still a click.
+   */
+  onDragStart?: (x: number, y: number) => DragHandler | null | undefined
   /** Class of the selection box element. Default `skeinmap-selection` (see `skeinmap/style.css`). */
   selectionClassName?: string
 }
@@ -46,6 +60,8 @@ export interface PanZoomAdapter extends MapAdapter {
   setView(centerX: number, centerY: number, k?: number): void
   /** Fit units `[x0, y0, x1, y1]` into the element with `padding` pixels around. */
   fitBounds(bounds: Bounds, padding?: number): void
+  /** Scene coordinates at container pixel `(x, y)`; units when the projection is a custom one. */
+  unproject(x: number, y: number): [number, number]
   /** Listen to view changes (after the layer repainted). Returns the unsubscribe. */
   onViewChange(callback: (view: { centerX: number; centerY: number; k: number }) => void): () => void
   /** Stop observing the element. The layer's own `destroy()` detaches the canvases. */
@@ -113,6 +129,9 @@ export function createPanZoomAdapter(element: HTMLElement, options: PanZoomOptio
   let downAt: [number, number] = [0, 0]
   let pinch: { dist: number; mid: [number, number] } | null = null
 
+  /** A drag taken over by `onDragStart`, and the pointer it belongs to. */
+  let drag: { id: number; handler: DragHandler } | null = null
+
   // Shift-drag box selection.
   let box: { x0: number; y0: number; x1: number; y1: number; el: HTMLDivElement } | null = null
   const drawBox = () => {
@@ -125,6 +144,7 @@ export function createPanZoomAdapter(element: HTMLElement, options: PanZoomOptio
 
   const onPointerDown = (e: PointerEvent) => {
     if (!interactive) return
+    if (drag) return
     const p = local(e)
     if (e.shiftKey && options.onBoxSelect && pointers.size === 0) {
       const el = document.createElement('div')
@@ -141,6 +161,8 @@ export function createPanZoomAdapter(element: HTMLElement, options: PanZoomOptio
     if (pointers.size === 1) {
       moved = false
       downAt = p
+      const handler = options.onDragStart?.(p[0], p[1])
+      if (handler) drag = { id: e.pointerId, handler }
     }
     if (pointers.size === 2) {
       const [a, b] = [...pointers.values()]
@@ -153,6 +175,12 @@ export function createPanZoomAdapter(element: HTMLElement, options: PanZoomOptio
       box.x1 = p[0]
       box.y1 = p[1]
       drawBox()
+      return
+    }
+    if (drag) {
+      if (e.pointerId !== drag.id) return
+      if (Math.abs(p[0] - downAt[0]) + Math.abs(p[1] - downAt[1]) > 3) moved = true
+      if (moved) drag.handler.move(p[0], p[1])
       return
     }
     const prev = pointers.get(e.pointerId)
@@ -187,6 +215,11 @@ export function createPanZoomAdapter(element: HTMLElement, options: PanZoomOptio
       return
     }
     const had = pointers.delete(e.pointerId)
+    if (drag?.id === e.pointerId) {
+      const { handler } = drag
+      drag = null
+      handler.end?.()
+    }
     if (pointers.size < 2) pinch = null
     if (had && pointers.size === 0 && !moved) {
       const p = local(e)
@@ -279,6 +312,7 @@ export function createPanZoomAdapter(element: HTMLElement, options: PanZoomOptio
         element.removeEventListener('keydown', onKeyDown)
         box?.el.remove()
         box = null
+        drag = null
         events = null
       }
     },
@@ -298,6 +332,11 @@ export function createPanZoomAdapter(element: HTMLElement, options: PanZoomOptio
       if (bw > 0 || bh > 0)
         k = Math.min(maxK, Math.max(minK, Math.min(bw > 0 ? w / bw : Infinity, bh > 0 ? h / bh : Infinity)))
       changed()
+    },
+    unproject(x, y) {
+      const ux = cx + (x - width / 2) / k
+      const uy = cy + (y - height / 2) / k
+      return projection.kind === 'mercator' ? mercatorInverse(ux, uy) : [ux, uy]
     },
     onViewChange(cb) {
       viewListeners.add(cb)

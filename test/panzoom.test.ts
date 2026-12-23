@@ -2,6 +2,7 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { createPanZoomAdapter } from '../src/adapters/panzoom'
 import { createGraphLayer } from '../src/layer'
+import { MERCATOR } from '../src/projection'
 import { SceneBuilder } from '../src/scene'
 import { installFakeCanvas } from './helpers/fakeCanvas'
 
@@ -97,5 +98,48 @@ describe('createPanZoomAdapter', () => {
     pe('pointerup', 101, 101)
     expect(onNodeClick).toHaveBeenCalledWith(0)
     layer.destroy()
+  })
+
+  it('hands a drag over to onDragStart, and pans when that declines', () => {
+    const el = host()
+    const handler = { move: vi.fn(), end: vi.fn() }
+    const onDragStart = vi.fn((x: number) => (x < 400 ? handler : null))
+    const a = createPanZoomAdapter(el, { onDragStart, center: [400, 300] })
+    const b = new SceneBuilder()
+    b.node(100, 100)
+    const onNodeClick = vi.fn()
+    const layer = createGraphLayer(a, { scene: b.build(), styles: { nodes: [], edges: [] }, onNodeClick })
+    const send = (type: string, x: number, y: number) =>
+      el.dispatchEvent(Object.assign(new MouseEvent(type, { clientX: x, clientY: y }), { pointerId: 1 }))
+    send('pointerdown', 100, 100)
+    send('pointermove', 101, 101)
+    expect(handler.move).not.toHaveBeenCalled()
+    send('pointerup', 101, 101)
+    expect(handler.end).toHaveBeenCalledTimes(1)
+    expect(onNodeClick).toHaveBeenCalledWith(0)
+
+    send('pointerdown', 100, 100)
+    send('pointermove', 150, 120)
+    expect(handler.move).toHaveBeenCalledWith(150, 120)
+    send('pointerup', 150, 120)
+    expect(handler.end).toHaveBeenCalledTimes(2)
+    expect(onNodeClick).toHaveBeenCalledTimes(1)
+    expect(a.view).toEqual({ centerX: 400, centerY: 300, k: 1 })
+
+    send('pointerdown', 500, 100)
+    send('pointermove', 450, 100)
+    send('pointerup', 450, 100)
+    expect(a.view.centerX).toBe(450)
+    layer.destroy()
+  })
+
+  it('unprojects container pixels to scene coordinates', () => {
+    const plain = createPanZoomAdapter(host(), { center: [10, 20], k: 2 })
+    expect(plain.unproject(400, 300)).toEqual([10, 20])
+    expect(plain.unproject(420, 290)).toEqual([20, 15])
+    const map = createPanZoomAdapter(host(), { projection: MERCATOR, center: [128, 128] })
+    const [lon, lat] = map.unproject(400 + 64, 300)
+    expect(lon).toBeCloseTo(90)
+    expect(lat).toBeCloseTo(0)
   })
 })

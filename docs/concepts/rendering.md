@@ -157,6 +157,6 @@ were. To try WebGL again, create a new layer.
 
 ## Coalescing
 
-`setScene`, `restyle`, `redraw` and `setOptions` schedule one paint on the next animation
+`setScene`, `updateScene`, `restyle`, `redraw` and `setOptions` schedule one paint on the next animation
 frame, so any number of them in the same tick paint once. View changes from the adapter
 repaint synchronously, so the graph moves in step with the map's own canvas or tiles.
