@@ -45,7 +45,7 @@ scope.onmessage = (event) => {
   }
   // A request for a scene that has since been replaced is dropped.
   if (!current || current.sceneId !== msg.sceneId) return
-  const level = current.computer.level(msg.zoom)
+  const level = current.computer.level(msg.zoom, undefined, msg.heightZoom)
   const response: LodWorkerResponse = { sceneId: msg.sceneId, level }
   scope.postMessage(response, [level.nodes.buffer, level.segEdge.buffer, level.segP0.buffer, level.segP1.buffer])
 }

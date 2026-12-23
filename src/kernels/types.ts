@@ -30,6 +30,10 @@ export interface LodGeometry {
   edgePathEnd?: Uint32Array
   unitPX?: Float64Array
   unitPY?: Float64Array
+  /** Heights of the nodes and path points, in units; absent: 0. Only read by levels with a
+   *  `heightZoom` (see {@link LodComputer.level}). */
+  unitZ?: Float64Array
+  unitPZ?: Float64Array
   /**
    * `[x0, y0, x1, y1]` covering every position, in units. Cells are counted from
    * `(x0, y0)`. Default: the Mercator world `[0, 0, 256, 256]`. Cell keys must stay exact
@@ -39,10 +43,22 @@ export interface LodGeometry {
   bounds?: readonly [number, number, number, number]
 }
 
-/** Whether a level at `zoom` keeps exact cell keys for `bounds` (see {@link LodGeometry.bounds}). */
-export function lodFits(bounds: readonly [number, number, number, number], zoom: number, cellPx = 2): boolean {
-  const span = Math.max(bounds[2] - bounds[0], bounds[3] - bounds[1])
-  return Number.isFinite(span) && (span * Math.pow(2, zoom)) / cellPx < 2 ** 26
+/**
+ * Whether a level at `zoom` keeps exact cell keys for `bounds` (see {@link LodGeometry.bounds}).
+ * With a `heightZoom`, `height` is the largest height in magnitude, in units.
+ */
+export function lodFits(
+  bounds: readonly [number, number, number, number],
+  zoom: number,
+  cellPx = 2,
+  height = 0,
+  heightZoom = 0,
+): boolean {
+  const cells = (span: number, z: number) => (span * Math.pow(2, z)) / cellPx
+  const cols = cells(bounds[2] - bounds[0], zoom)
+  const rows = cells(bounds[3] - bounds[1], zoom)
+  if (!(Math.max(cols, rows) < 2 ** 26)) return false
+  return height === 0 || (cols + 2) * (rows + 2) * (cells(height, heightZoom) + 2) < 2 ** 53
 }
 
 /**
@@ -53,6 +69,8 @@ export function lodFits(bounds: readonly [number, number, number, number], zoom:
  */
 export interface LodLevel {
   zoom: number
+  /** Set when heights were binned too (see {@link LodComputer.level}). */
+  heightZoom?: number
   nodes: Uint32Array
   segEdge: Uint32Array
   segP0: Int32Array
@@ -61,8 +79,12 @@ export interface LodLevel {
 
 /** Computes levels of detail for one geometry (held between calls). */
 export interface LodComputer {
-  /** The level for `zoom`, where one unit is `2^zoom` pixels; cells are `cellPx` wide. */
-  level(zoom: number, cellPx?: number): LodLevel
+  /**
+   * The level for `zoom`, where one unit is `2^zoom` pixels; cells are `cellPx` wide. With a
+   * `heightZoom` cells are also `cellPx` tall, one unit of height being `2^heightZoom`
+   * pixels: elements at different heights stay apart, for a view that lifts them.
+   */
+  level(zoom: number, cellPx?: number, heightZoom?: number): LodLevel
   /** Release memory held for the geometry (WASM side). */
   dispose(): void
 }

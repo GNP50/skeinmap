@@ -138,15 +138,22 @@ class IntList {
  * Bin positions into `cellPx` cells at `zoom` (in units, so one result holds for the
  * whole zoom level). Per cell one node *per style* is kept; a straight edge whose ends
  * share a cell is dropped; edges joining the same two cells with the same style are
- * drawn once; a routed edge keeps one point per cell it crosses. Hidden elements (style
+ * drawn once; a routed edge keeps one point per cell it crosses. With a `heightZoom` cells
+ * are boxes, stacked in layers (see `LodComputer.level`). Hidden elements (style
  * {@link HIDDEN_STYLE}) are left out: a hidden node is never kept, a hidden edge produces
  * no segment.
  */
-export function computeLodLevelTs(g: LodGeometry, zoom: number, cellPx = 2): LodLevel {
+export function computeLodLevelTs(g: LodGeometry, zoom: number, cellPx = 2, heightZoom?: number): LodLevel {
   const cell = cellPx / Math.pow(2, zoom)
-  const [bx0, by0, bx1] = g.bounds ?? MERCATOR_BOUNDS
+  const [bx0, by0, bx1, by1] = g.bounds ?? MERCATOR_BOUNDS
   const cols = Math.ceil((bx1 - bx0) / cell) + 1
   const cellOf = (x: number, y: number) => Math.floor((x - bx0) / cell) + Math.floor((y - by0) / cell) * cols
+  // What a height adds to the key of its cell.
+  const layer = heightZoom === undefined ? 0 : cellPx / Math.pow(2, heightZoom)
+  const perLayer = cols * (Math.ceil((by1 - by0) / cell) + 1)
+  const nodeZ = layer > 0 ? g.unitZ : undefined
+  const pathZ = layer > 0 ? g.unitPZ : undefined
+  const layerOf = (z: number) => Math.floor(z / layer) * perLayer
 
   // Nodes: one per (cell, style).
   const nodeCell = new Float64Array(g.nodeCount)
@@ -154,7 +161,7 @@ export function computeLodLevelTs(g: LodGeometry, zoom: number, cellPx = 2): Lod
   const keep = new Uint32Array(g.nodeCount)
   let kept = 0
   for (let i = 0; i < g.nodeCount; i++) {
-    const c = cellOf(g.unitX[i], g.unitY[i])
+    const c = cellOf(g.unitX[i], g.unitY[i]) + (nodeZ ? layerOf(nodeZ[i]) : 0)
     nodeCell[i] = c
     const style = g.nodeStyle[i]
     if (style === HIDDEN_STYLE) continue
@@ -180,9 +187,9 @@ export function computeLodLevelTs(g: LodGeometry, zoom: number, cellPx = 2): Lod
     if (starts && ends && px && py && ends[e] - starts[e] >= 2) {
       // A routed edge: one point per cell it crosses.
       let last = starts[e]
-      let lastCell = cellOf(px[last], py[last])
+      let lastCell = cellOf(px[last], py[last]) + (pathZ ? layerOf(pathZ[last]) : 0)
       for (let p = starts[e] + 1; p < ends[e]; p++) {
-        const c = cellOf(px[p], py[p])
+        const c = cellOf(px[p], py[p]) + (pathZ ? layerOf(pathZ[p]) : 0)
         if (c === lastCell && p < ends[e] - 1) continue
         if (c !== lastCell) {
           segEdge.push(e)
@@ -208,6 +215,7 @@ export function computeLodLevelTs(g: LodGeometry, zoom: number, cellPx = 2): Lod
 
   return {
     zoom,
+    heightZoom,
     nodes: keep.slice(0, kept),
     segEdge: new Uint32Array(segEdge.data.buffer.slice(0, segEdge.length * 4)),
     segP0: segP0.data.slice(0, segP0.length),
@@ -507,7 +515,7 @@ export const tsKernels: Kernels = {
   projectMercator: projectMercatorTs,
   createLod(geometry: LodGeometry): LodComputer {
     return {
-      level: (zoom, cellPx) => computeLodLevelTs(geometry, zoom, cellPx),
+      level: (zoom, cellPx, heightZoom) => computeLodLevelTs(geometry, zoom, cellPx, heightZoom),
       dispose: () => {},
     }
   },

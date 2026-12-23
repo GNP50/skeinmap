@@ -75,8 +75,9 @@ export interface GlRenderer {
   setStyles(scene: Scene, styles: SceneStyles): void
   /** One icon tile per node style (see `IconTiles`). */
   setIcons(styles: SceneStyles, tiles: readonly (HTMLCanvasElement | null)[]): void
-  setLevel(zoom: number, subset: InstanceSubset | null): void
-  hasLevel(zoom: number): boolean
+  /** Store a level under a key of the caller's; null when it is not worth drawing. */
+  setLevel(key: string, subset: InstanceSubset | null): void
+  hasLevel(key: string): boolean
   dropLevels(): void
   setOverlay(subset: InstanceSubset): void
   /** Instances in the full scene, uploaded or not. */
@@ -88,7 +89,7 @@ export interface GlRenderer {
   uploadFull(): void
   readonly lastDrawn: number
   /** Draw; `copies` are unit x offsets at which the scene is drawn again (world copies). */
-  draw(view: GlView, levelZoom?: number | null, copies?: readonly number[]): void
+  draw(view: GlView, level?: string | null, copies?: readonly number[]): void
   dispose(): void
   readonly lost: boolean
 }
@@ -745,7 +746,7 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
 
   let full: InstanceSet | null = null
   let overlay: InstanceSet | null = null
-  const levels = new Map<number, InstanceSet | null>()
+  const levels = new Map<string, InstanceSet | null>()
 
   // Arrowheads: rebuilt with the styles (which edges carry one depends on them).
   const arrowPos = gl.createBuffer()
@@ -972,21 +973,21 @@ export function createGlRenderer(canvas: HTMLCanvasElement): GlRenderer | null {
       }
       if (changed) gl.generateMipmap(target)
     },
-    setLevel(zoom, subset) {
-      deleteSet(levels.get(zoom) ?? null)
-      levels.set(zoom, subset && scene ? createSet(subset) : null)
+    setLevel(key, subset) {
+      deleteSet(levels.get(key) ?? null)
+      levels.set(key, subset && scene ? createSet(subset) : null)
     },
-    hasLevel(zoom) {
-      return levels.has(zoom)
+    hasLevel(key) {
+      return levels.has(key)
     },
     dropLevels,
     setOverlay(subset) {
       deleteSet(overlay)
       overlay = scene && (subset.nodes.length > 0 || subset.segEdge.length > 0) ? createSet(subset) : null
     },
-    draw(view, levelZoom, copies) {
+    draw(view, levelKey, copies) {
       if (lost || !scene) return
-      const level = levelZoom != null ? levels.get(levelZoom) : null
+      const level = levelKey != null ? levels.get(levelKey) : null
       if (!level) uploadFull()
       const base = (level ?? full)!
       const w = Math.round(view.width * view.dpr)

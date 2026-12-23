@@ -99,7 +99,7 @@ export function createWasmKernels(glue: typeof Glue): Kernels {
 
     createLod(g: LodGeometry): LodComputer {
       const paths = !!(g.edgePathStart && g.edgePathEnd && g.unitPX && g.unitPY)
-      const [bx0, by0, bx1] = g.bounds ?? [0, 0, 256, 256]
+      const [bx0, by0, bx1, by1] = g.bounds ?? [0, 0, 256, 256]
       let handle: Glue.LodGeometry | null = new glue.LodGeometry(
         g.unitX.subarray(0, g.nodeCount),
         g.unitY.subarray(0, g.nodeCount),
@@ -111,19 +111,24 @@ export function createWasmKernels(glue: typeof Glue): Kernels {
         paths ? g.edgePathEnd!.subarray(0, g.edgeCount) : EMPTY_U32,
         paths ? g.unitPX! : EMPTY_F64,
         paths ? g.unitPY! : EMPTY_F64,
+        g.unitZ?.subarray(0, g.nodeCount) ?? EMPTY_F64,
+        (paths && g.unitPZ) || EMPTY_F64,
         bx0,
         by0,
         bx1,
+        by1,
       )
       const token = {}
       registry?.register(token, handle, token)
       return {
-        level(zoom, cellPx = 2): LodLevel {
+        level(zoom, cellPx = 2, heightZoom): LodLevel {
           if (!handle) throw new Error('LodComputer used after dispose()')
-          const r = handle.level(cellPx / Math.pow(2, zoom))
+          const layer = heightZoom === undefined ? 0 : cellPx / Math.pow(2, heightZoom)
+          const r = handle.level(cellPx / Math.pow(2, zoom), layer)
           try {
             return {
               zoom,
+              heightZoom,
               nodes: r.take_u32(0),
               segEdge: r.take_u32(1),
               segP0: signed(r.take_u32(2)),

@@ -54,8 +54,9 @@ has loaded, and can run in a worker. See [WebAssembly kernels](../concepts/wasm.
   `edgeColor`, `edgeWidth` adds 4 bytes per element; changing them re-uploads them with the
   style bytes, which is cheap but not nothing at a million elements.
 - **Elevations cost a sort** in `setScene` (a few hundred milliseconds for a million nodes and a
-  million edges in random order, nothing when they are already ascending), and in a pitched view
-  they can switch the [level of detail](../concepts/rendering.md#level-of-detail) off.
+  million edges in random order, nothing when they are already ascending), and a pitched view
+  needs [levels of detail](../concepts/rendering.md#level-of-detail) of its own, which keep more
+  elements the more elevations differ between neighbours.
 - **Group by style** when building the scene, especially for Canvas 2D: state changes happen
   once per run of equal styles.
 - **Pre-project paths** (`pathUnitX/pathUnitY`) when you rebuild scenes often and most

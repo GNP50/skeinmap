@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import type { LayerElements, MapAdapter } from '../src/adapter'
+import type { LayerElements, MapAdapter, Viewport } from '../src/adapter'
 import { initWasm, setKernelPreference } from '../src/kernels/index'
 import { createGraphLayer, type GraphLayer, type GraphLayerOptions } from '../src/layer'
 import { levelLikelyWorth } from '../src/lod/estimate'
@@ -41,9 +41,9 @@ afterEach(() => {
   setKernelPreference('auto')
 })
 
-function show(scene: Scene, options: Partial<GraphLayerOptions> = {}) {
+function show(scene: Scene, options: Partial<GraphLayerOptions> = {}, camera?: Viewport['camera']) {
   const host = document.createElement('div')
-  const view = { width: 800, height: 600, k: 1, centerX: 5, centerY: 2, rotation: 0, zoom: 0, dpr: 1 }
+  const view = { width: 800, height: 600, k: 1, centerX: 5, centerY: 2, rotation: 0, zoom: 0, dpr: 1, camera }
   let repaint = () => {}
   const adapter: MapAdapter = {
     projection: IDENTITY,
@@ -105,6 +105,38 @@ describe('first frame of a large scene (WebGL)', () => {
     expect(Math.max(...draws)).toBeLessThan(FULL / 5)
   })
 
+  it('bins and estimates by height in a pitched view', () => {
+    const camera = { pitch: Math.PI / 3, distance: 900 }
+    const raised = (z: (i: number) => number): Scene => ({
+      ...lattice(0.1),
+      nodeZ: Float64Array.from({ length: NODES }, (_, i) => z(i)),
+    })
+    // Two storeys: twice the nodes of the ground, plus the edges between them.
+    const flat = show(
+      raised(() => 0),
+      {},
+      camera,
+    ).layer
+    const ground = flat.stats.drawn
+    flat.destroy()
+    const storeys = show(
+      raised((i) => (i % 2) * 20),
+      {},
+      camera,
+    ).layer
+    expect(storeys.stats.lodZoom).not.toBeNull()
+    expect(drawn()).toBeLessThan(FULL / 2)
+    expect(storeys.stats.drawn).toBeGreaterThan(ground)
+    storeys.destroy()
+    // Every node at a height of its own: nothing to leave out, so no level comes first.
+    const apart = show(
+      raised((i) => ((i * 1597) % NODES) / 10),
+      {},
+      camera,
+    ).layer
+    expect(apart.stats).toMatchObject({ lodZoom: null, drawn: FULL })
+  })
+
   it('draws the full scene at once when a level would leave little out', () => {
     const { layer } = show(lattice(5))
     expect(layer.stats).toMatchObject({ lodZoom: null, drawn: FULL })
@@ -148,6 +180,13 @@ describe('levelLikelyWorth', () => {
     const alone = edges(0, () => 0)
     expect(levelLikelyWorth(alone, 0)).toBe(true) // 6 nodes a cell
     expect(levelLikelyWorth(alone, 6)).toBe(false) // 670 cells a node
+  })
+
+  it('counts layers of height when they are binned', () => {
+    const tall = { ...edges(0, () => 0), unitZ: Float64Array.from({ length: n }, () => random() * 256) }
+    expect(levelLikelyWorth(tall, 0)).toBe(true)
+    expect(levelLikelyWorth(tall, 0, 2, 0)).toBe(false) // 128 layers
+    expect(levelLikelyWorth(tall, 0, 2, -8)).toBe(true) // one
   })
 
   it('counts the edges that would stay', () => {

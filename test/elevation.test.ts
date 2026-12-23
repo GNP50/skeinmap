@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { AdapterEvents, LayerElements, MapAdapter, Viewport } from '../src/adapter'
-import { cameraOf, clipSegment, groundReach, type ViewPoint } from '../src/camera'
+import { cameraOf, clipSegment, groundReach, magnification, type ViewPoint } from '../src/camera'
 import { createClusterIndex } from '../src/cluster'
 import { ascendingOrder, pathElevations, stackingOf } from '../src/elevation'
 import { sceneFromGeoJSON, sceneFromGraph, sceneToGeoJSON } from '../src/interop'
@@ -308,6 +308,34 @@ describe('camera', () => {
     expect(groundReach(view(0))).toBe(250)
     expect(groundReach(view(0.8))).toBeGreaterThan(250)
     expect(groundReach(view(1.4))).toBe(Infinity)
+  })
+})
+
+describe('magnification', () => {
+  const base: Viewport = { width: 800, height: 600, k: 2, centerX: 0, centerY: 0, zoom: 0 }
+
+  it('is the largest scale on screen, on the ground and at the top of the scene', () => {
+    expect(magnification(base, 100)).toBe(1)
+    for (const top of [0, 60]) {
+      const view = { ...base, camera: { pitch: 1, distance: 900, elevation: 5 } }
+      const cam = cameraOf(view, 1)!
+      const p: ViewPoint = { x: 0, y: 0, w: 0 }
+      // Walk towards the viewer at that height, up to the bottom edge.
+      let w = Infinity
+      for (let y = -200; y < 400; y += 0.01) {
+        cam.toView(0, y, top, p)
+        if (p.w < cam.near || cam.screenY(p.y, p.w) > 600) break
+        w = p.w
+      }
+      expect(magnification(view, top)).toBeCloseTo(900 / w, 3)
+    }
+  })
+
+  it('is bounded where the scene reaches the camera', () => {
+    const view = { ...base, camera: { pitch: 1, distance: 900 } }
+    expect(magnification(view, 1e6)).toBe(50)
+    expect(magnification(view, -1e6)).toBe(1)
+    expect(magnification({ ...base, camera: { pitch: 2, distance: 900 } }, 0)).toBe(50)
   })
 })
 
